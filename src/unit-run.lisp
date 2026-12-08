@@ -78,13 +78,12 @@ record past it), as a list of (text . last-line-covered). MARK-LINE gets \">\"."
       (mapc #'gap gaps))
     (nreverse out)))
 
-(defun %rfc3339 (universal-time &optional ms)
-  (multiple-value-bind (s mi h d mo y) (decode-universal-time universal-time 0)
-    (format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0d~@[.~3,'0d~]Z" y mo d h mi s ms)))
+(defun %rfc3339 (universal-time)
+  (dt:print-rfc3339 (dt:make-instant (- universal-time +unix-epoch-ut+))))
 
 (defun %rfc3339-ms (unix-ms)
   (multiple-value-bind (secs ms) (floor unix-ms 1000)
-    (%rfc3339 (+ secs +unix-epoch-ut+) ms)))
+    (dt:print-rfc3339 (dt:make-instant secs (* ms 1000000)) :fraction-digits 3)))
 
 (defun %status-word (unit)
   "unit_list / unit_read: running, starting, exited <code>, failed <code>,
@@ -166,35 +165,12 @@ restart (the unit is marked :KILLED and swept later)."
          (unit (and v (plusp v) (position (char s (1- n)) "smhd"))))
     (and unit (- now (* v (svref #(1000 60000 3600000 86400000) unit))))))
 
-(defun %days-in-month (year month)
-  (if (= month 2)
-      (if (and (zerop (mod year 4)) (or (plusp (mod year 100)) (zerop (mod year 400)))) 29 28)
-      (svref #(31 28 31 30 31 30 31 31 30 31 30 31) (1- month))))
-
 (defun %rfc3339-unix-ms (s)
-  "YYYY-MM-DD(T|t| )hh:mm:ss[.fraction](Z|z|±hh:mm) → Unix ms, else NIL."
-  (let ((n (length s)))
-    (when (and (>= n 20) (char= (char s 4) #\-) (char= (char s 7) #\-)
-               (find (char s 10) "Tt ") (char= (char s 13) #\:) (char= (char s 16) #\:))
-      (let ((y (%digits s 0 4)) (mo (%digits s 5 7)) (d (%digits s 8 10))
-            (h (%digits s 11 13)) (mi (%digits s 14 16)) (sec (%digits s 17 19))
-            (i 19) (ms 0) (offset nil))
-        (when (and (< i n) (char= (char s i) #\.))
-          (let ((e (or (position-if-not #'digit-char-p s :start (1+ i)) n)))
-            (when (= e (1+ i))
-              (return-from %rfc3339-unix-ms nil))
-            (setf ms (floor (* 1000 (parse-integer s :start (1+ i) :end e)) (expt 10 (- e i 1)))
-                  i e)))
-        (cond ((and (= i (1- n)) (find (char s i) "Zz"))
-               (setf offset 0))
-              ((and (= (- n i) 6) (find (char s i) "+-") (char= (char s (+ i 3)) #\:))
-               (let ((oh (%digits s (1+ i) (+ i 3))) (om (%digits s (+ i 4) n)))
-                 (when (and oh om (< oh 24) (< om 60))
-                   (setf offset (* (if (char= (char s i) #\-) -1 1) (+ (* oh 60) om) 60000))))))
-        (when (and y mo d h mi sec offset (>= y 1900) (<= 1 mo 12)
-                   (<= 1 d (%days-in-month y mo)) (< h 24) (< mi 60) (< sec 60))
-          (+ (* 1000 (- (encode-universal-time sec mi h d mo y 0) +unix-epoch-ut+))
-             ms (- offset)))))))
+  "An RFC 3339 time (DATETIME-PROTOCOL:PARSE-RFC3339) → Unix ms, else NIL."
+  (handler-case
+      (let ((i (dt:zoned-moment-to-instant (dt:parse-rfc3339 s))))
+        (+ (* 1000 (dt:instant-seconds i)) (floor (dt:instant-nanos i) 1000000)))
+    (dt:datetime-error () nil)))
 
 (defun parse-time-argument (string &key now)
   "→ Unix epoch milliseconds for a since / until argument: an RFC 3339 time
@@ -887,7 +863,7 @@ line naming unit ID, everything within MAX characters."
             (multiple-value-bind (records gap-bytes next)
                 (%read-unit-records log (1+ (%unit-job-cursor job)) :drain finished)
               (setf (%unit-job-cursor job) (max (%unit-job-cursor job) (1- next)))
-              (values (values (%utf8-decode-lenient (%records-octets records))) gap-bytes))
+              (values (values (fs:utf8-decode (%records-octets records))) gap-bytes))
             (let* ((all (sup:unit-output u))
                    (start (min (%unit-job-text-cursor job) (length all))))
               (setf (%unit-job-text-cursor job) (length all))

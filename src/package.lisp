@@ -4,6 +4,7 @@
   (:local-nicknames (#:agent #:ai-agent-protocol)
                     (#:llm #:llm-protocol)
                     (#:fs #:cl-stack-pathlib)
+                    (#:dt #:datetime-protocol)
                     (#:diff #:diff-protocol)
                     (#:json #:json-protocol)
                     (#:pty #:pty-protocol)

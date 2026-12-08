@@ -1,71 +1,13 @@
 (in-package #:agent-tools)
 
-;;; Output text for the model (H2c, pure): lenient UTF-8 decoding, cleaning
+;;; Output text for the model (H2c, pure): lenient UTF-8 decoding (FS:UTF8-DECODE), cleaning
 ;;; (CR LF, ANSI escapes, progress-bar CRs, control characters) and head +
 ;;; tail truncation. The job buffers (src/shell-run.lisp) decode with
-;;; %UTF8-DECODE-LENIENT as octets arrive and clean with CLEAN-SHELL-OUTPUT
+;;; FS:UTF8-DECODE :PARTIAL as octets arrive and clean with CLEAN-SHELL-OUTPUT
 ;;; when a chunk is taken; %TAKE-END keeps a take from splitting a CR LF or
 ;;; an escape sequence.
 
 (defconstant +replacement-char+ (code-char #xFFFD))
-
-(defun %utf8-sequence-length (b0)
-  "Bytes a UTF-8 sequence led by B0 takes, or NIL when B0 cannot lead one."
-  (cond ((< b0 #x80) 1)
-        ((< b0 #xC2) nil)
-        ((< b0 #xE0) 2)
-        ((< b0 #xF0) 3)
-        ((< b0 #xF5) 4)
-        (t nil)))
-
-(defun %utf8-decode-lenient (bytes &key (start 0) (end (length bytes)) partial)
-  "Decode the octets BYTES[START, END) as UTF-8, with U+FFFD for each byte
-that does not belong to a valid sequence. With PARTIAL, a valid but
-unfinished sequence at the end is left undecoded.
-→ (values string index-after-the-decoded-octets)."
-  (let ((out (make-array (- end start) :element-type 'character :fill-pointer 0))
-        (i start))
-    (loop while (< i end)
-          do (let* ((b0 (aref bytes i))
-                    (n (%utf8-sequence-length b0)))
-               (cond
-                 ((eql n 1)
-                  (vector-push (code-char b0) out)
-                  (incf i))
-                 ((null n)
-                  (vector-push +replacement-char+ out)
-                  (incf i))
-                 (t
-                  (let ((have 1))
-                    (loop while (and (< have n) (< (+ i have) end)
-                                     (= (logand (aref bytes (+ i have)) #xC0) #x80))
-                          do (incf have))
-                    (cond
-                      ((and (< have n) (= (+ i have) end) partial)
-                       ;; An unfinished sequence at the end: wait for more.
-                       (loop-finish))
-                      ((< have n)
-                       (vector-push +replacement-char+ out)
-                       (incf i))
-                      (t
-                       (let ((code (ecase n
-                                     (2 (logior (ash (logand b0 #x1F) 6)
-                                                (logand (aref bytes (+ i 1)) #x3F)))
-                                     (3 (logior (ash (logand b0 #x0F) 12)
-                                                (ash (logand (aref bytes (+ i 1)) #x3F) 6)
-                                                (logand (aref bytes (+ i 2)) #x3F)))
-                                     (4 (logior (ash (logand b0 #x07) 18)
-                                                (ash (logand (aref bytes (+ i 1)) #x3F) 12)
-                                                (ash (logand (aref bytes (+ i 2)) #x3F) 6)
-                                                (logand (aref bytes (+ i 3)) #x3F))))))
-                         (if (or (and (= n 3) (< code #x800))
-                                 (and (= n 4) (or (< code #x10000) (> code #x10FFFF)))
-                                 (<= #xD800 code #xDFFF))
-                             (progn (vector-push +replacement-char+ out)
-                                    (incf i))
-                             (progn (vector-push (code-char code) out)
-                                    (incf i n)))))))))))
-    (values (coerce out 'simple-string) i)))
 
 ;;; --- escape sequences --------------------------------------------------------
 
@@ -120,7 +62,7 @@ removed; in each line only the text after its last remaining CR kept; other
 control characters except TAB and LF removed."
   (let* ((text (if (stringp output)
                    output
-                   (values (%utf8-decode-lenient output))))
+                   (values (fs:utf8-decode output))))
          (n (length text))
          (out (make-string-output-stream))
          (line (make-array 80 :element-type 'character :adjustable t :fill-pointer 0))

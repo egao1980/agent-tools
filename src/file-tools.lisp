@@ -211,51 +211,14 @@ AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR."
 ;;; --- text ------------------------------------------------------------------
 
 (defun %utf8-decode (bytes)
-  "Strict UTF-8 decode of the octet vector BYTES → a simple string, or NIL
-when BYTES is not valid UTF-8."
-  (let ((n (length bytes))
-        (i 0)
-        (out (make-array (length bytes) :element-type 'character :fill-pointer 0)))
-    (flet ((cont (k)
-             (let ((b (and (< k n) (aref bytes k))))
-               (and b (= (logand b #xC0) #x80) (logand b #x3F)))))
-      (loop while (< i n)
-            do (let ((b0 (aref bytes i)))
-                 (multiple-value-bind (code width)
-                     (cond ((< b0 #x80) (values b0 1))
-                           ((< b0 #xC2) (values nil 1))
-                           ((< b0 #xE0)
-                            (let ((c1 (cont (+ i 1))))
-                              (values (and c1 (logior (ash (logand b0 #x1F) 6) c1)) 2)))
-                           ((< b0 #xF0)
-                            (let ((c1 (cont (+ i 1))) (c2 (cont (+ i 2))))
-                              (values (and c1 c2
-                                           (logior (ash (logand b0 #x0F) 12) (ash c1 6) c2))
-                                      3)))
-                           ((< b0 #xF5)
-                            (let ((c1 (cont (+ i 1))) (c2 (cont (+ i 2))) (c3 (cont (+ i 3))))
-                              (values (and c1 c2 c3
-                                           (logior (ash (logand b0 #x07) 18) (ash c1 12)
-                                                   (ash c2 6) c3))
-                                      4)))
-                           (t (values nil 1)))
-                   (when (or (null code)
-                             (and (= width 3) (< code #x800))
-                             (and (= width 4) (or (< code #x10000) (> code #x10FFFF)))
-                             (<= #xD800 code #xDFFF))
-                     (return-from %utf8-decode nil))
-                   (vector-push (code-char code) out)
-                   (incf i width)))))
-    (coerce out 'simple-string)))
+  "Strict UTF-8 decode of the octet vector BYTES → a string, or NIL when BYTES
+is not valid UTF-8."
+  (handler-case (fs:utf8-decode-strict bytes)
+    (fs:utf8-decoding-error () nil)))
 
 (defun %decode-text (bytes rel)
   (or (%utf8-decode bytes)
       (%input-error "~a is not valid UTF-8 text; only text files can be read or edited" rel)))
-
-(defun %utf8-length (string)
-  (loop for c across string
-        for k = (char-code c)
-        sum (cond ((< k #x80) 1) ((< k #x800) 2) ((< k #x10000) 3) (t 4))))
 
 (defun %binary-p (bytes)
   (find 0 bytes :end (min 8000 (length bytes))))
@@ -387,7 +350,7 @@ handler, so OVERWRITE and USE-CURRENT stay available.
           (%input-error "~a is a directory; write needs a file path" rel))
         (multiple-value-bind (hash written-p) (%cas-write path rel content expected)
           (if written-p
-              (format nil "Wrote ~a (~d bytes)~%hash: ~a" rel (%utf8-length content) hash)
+              (format nil "Wrote ~a (~d bytes)~%hash: ~a" rel (fs:utf8-length content) hash)
               ;; Only when a caller chose pathlib's USE-CURRENT.
               (format nil "Kept ~a unchanged (current content)~@[~%hash: ~a~]" rel hash)))))))
 

@@ -82,7 +82,7 @@
       (let ((bytes (if (%job-carry job)
                        (concatenate '(vector (unsigned-byte 8)) (%job-carry job) octets)
                        octets)))
-        (multiple-value-bind (string used) (%utf8-decode-lenient bytes :partial t)
+        (multiple-value-bind (string used) (fs:utf8-decode bytes :partial t)
           (setf (%job-carry job) (and (< used (length bytes)) (subseq bytes used)))
           (%job-push-text job string)))
       (setf (%job-last-data job) (%now))
@@ -510,27 +510,6 @@ the POSIX form /C:/dir/ is not a usable directory, and /dir/ elsewhere."
              :id id
              :message (format nil "there is no job ~a on this source; job_list shows the jobs" id))))
 
-(defun %utf8-encode (string)
-  (let ((out (make-array (length string) :element-type '(unsigned-byte 8)
-                                         :adjustable t :fill-pointer 0)))
-    (flet ((put (b) (vector-push-extend b out)))
-      (loop for c across string
-            for k = (char-code c)
-            do (cond ((< k #x80) (put k))
-                     ((< k #x800)
-                      (put (logior #xC0 (ash k -6)))
-                      (put (logior #x80 (logand k #x3F))))
-                     ((< k #x10000)
-                      (put (logior #xE0 (ash k -12)))
-                      (put (logior #x80 (logand (ash k -6) #x3F)))
-                      (put (logior #x80 (logand k #x3F))))
-                     (t
-                      (put (logior #xF0 (ash k -18)))
-                      (put (logior #x80 (logand (ash k -12) #x3F)))
-                      (put (logior #x80 (logand (ash k -6) #x3F)))
-                      (put (logior #x80 (logand k #x3F)))))))
-    (coerce out '(simple-array (unsigned-byte 8) (*)))))
-
 ;;; --- tools -------------------------------------------------------------------
 
 (defun %exit-line (job)
@@ -632,7 +611,7 @@ the POSIX form /C:/dir/ is not a usable directory, and /dir/ elsewhere."
          (job (%find-job tools id)))
     (unless (eq (shell-job-status job) :running)
       (%not-running job))
-    (unless (%job-write job (%utf8-encode input))
+    (unless (%job-write job (fs:utf8-encode input))
       (%not-running job))
     (%job-report tools job wait)))
 
