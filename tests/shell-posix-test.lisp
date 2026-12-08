@@ -19,6 +19,9 @@
                (bash tools "printf 'caf\\303\\251\\n'")))
     (ok (equal (exit-text (format nil "a~cb" (code-char #xFFFD)) 0)
                (bash tools "printf 'a\\377b\\n'")))
+    (ok (equal (exit-text (format nil "a~c" (code-char #xFFFD)) 0)
+               (bash tools "printf 'a\\342\\202'"))
+        "a character cut by the end of output: one U+FFFD")
     (ok (equal (exit-text (format nil "a~%~%b") 0) (bash tools "printf 'a\\n\\nb\\n\\n\\n'"))
         "final newlines are dropped, inner blank lines kept")))
 

@@ -7,8 +7,6 @@
 ;;; when a chunk is taken; %TAKE-END keeps a take from splitting a CR LF or
 ;;; an escape sequence.
 
-(defconstant +replacement-char+ (code-char #xFFFD))
-
 ;;; --- escape sequences --------------------------------------------------------
 
 (defun %escape-end (string i end)
