@@ -246,8 +246,9 @@ finished, so a caller that saw the end finds the launch released."
       (unless (%job-finished job)
         (setf first t)
         (let ((carry (shiftf (%job-carry job) nil)))
+          ;; A character cut by the end of the output: one U+FFFD.
           (when carry
-            (%job-push-text job (make-string (length carry) :initial-element +replacement-char+))))
+            (%job-push-text job (values (fs:utf8-decode carry)))))
         (setf (slot-value job 'status) (if (%job-killed job) :killed :exited)
               (%job-finished job) t
               (%job-mailbox job) '())
