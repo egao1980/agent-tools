@@ -18,7 +18,7 @@
                                   (uiop:temporary-directory)))))
        (ensure-directories-exist dir)
        (unwind-protect
-            (p:with-filesystem (p::*local-filesystem*)
+            (p:with-filesystem ((p:local-filesystem))
               (funcall fn (p:ensure-path (truename dir) :directory t)))
          (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))))
 
@@ -76,7 +76,7 @@ which is not an ERROR) FORM signals, or NIL when it returns."
   (and (stringp haystack) (search needle haystack) t))
 
 (defun octets (string)
-  (p::utf8-string-to-octets string))
+  (p:utf8-encode string))
 
 (defun digest (string)
   "\"sha256:…\" of the UTF-8 octets of STRING."
@@ -166,9 +166,7 @@ which is not an ERROR) FORM signals, or NIL when it returns."
   (call-next-method))
 
 (defun make-racing-filesystem ()
-  (let ((fs (make-instance 'racing-filesystem)))
-    (setf (gethash "/" (p::memory-fs-root fs)) :dir)
-    fs))
+  (make-instance 'racing-filesystem))
 
 ;;; A memory filesystem whose reads meet (cl-stack-code#30): while GATE is a
 ;;; count N > 0, each FS-READ-BYTES waits, up to a second, until N reads have
@@ -195,9 +193,7 @@ which is not an ERROR) FORM signals, or NIL when it returns."
       (bt2:condition-broadcast (%rendezvous-cv fs)))))
 
 (defun make-rendezvous-filesystem ()
-  (let ((fs (make-instance 'rendezvous-filesystem)))
-    (setf (gethash "/" (p::memory-fs-root fs)) :dir)
-    fs))
+  (make-instance 'rendezvous-filesystem))
 
 (defun make-zip-root (entries)
   "Root PATH \"/\" of a read-only zip filesystem over ENTRIES ((name text) …)."

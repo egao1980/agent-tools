@@ -32,6 +32,8 @@ Version **0.3.1**: H8c `unit-tools` (0.3.0); 0.3.1 centres a `unit_read` ref win
 | `grep` | **`pattern`**, `path`, `include`, `regex`, `case_insensitive`, `max_results` |
 | `ls` | `path` |
 
+Version **0.5.1** needs cl-stack-pathlib 0.15.1 and uses only its exports (`local-filesystem`, `utf8-encode`); a test fails on any `pkg::name` in `src/` or `tests/` (#24).
+
 Version **0.5.0** closes four ways past permission rules (#15–#18):
 
 - File tools: the `path:` resource also names the file the call reaches, after in-root symlinks and in its on-disk letter case. `read link/key` gives `("path:link/key" "path:secrets/key")`; `.ENV` on macOS gives `("path:.ENV" "path:.env")`. A deny on either form holds. A reached file that cannot be told adds `"*"`.

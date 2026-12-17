@@ -197,7 +197,7 @@ tree. The implementation may add slots (jobs, a lock, the id counter)."))
 filesystem by identity)."
   (if (typep fs:*filesystem* 'fs:local-filesystem)
       fs:*filesystem*
-      fs::*local-filesystem*))
+      (fs:local-filesystem)))
 
 (defun %check-env (env)
   (unless (and (listp env)
