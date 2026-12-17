@@ -1,10 +1,10 @@
 (defsystem "agent-tools"
-  :version "0.5.0"
+  :version "0.5.1"
   :description "Coding agent tools as ai-agent-protocol tool sources: files (read, write, edit, multi_edit, glob, grep, ls) over any cl-stack-pathlib filesystem, shell (bash, background jobs, command scanner for permissions), and supervisor units (list, search, read, tail, control their logs); shell commands optionally confined through a compute-protocol backend"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "ai-agent-protocol" "0.10.0")
-               (:version "cl-stack-pathlib" "0.11.0")
+               (:version "cl-stack-pathlib" "0.15.1")
                ;; 0.4.2: RFC 3339 parse / print (strict fields, :fraction-digits)
                (:version "datetime-protocol" "0.6.0")
                (:version "diff-protocol" "0.2.0")
@@ -56,6 +56,7 @@
   :serial t
   :components ((:file "package")
                (:file "support")
+               (:file "public-api-test")
                (:module "fixtures"
                 :components ((:static-file "crlf.txt")))
                (:file "construct-test")
