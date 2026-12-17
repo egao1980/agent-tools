@@ -39,6 +39,20 @@ temp state directory) and KEYS; UNITS: a UNIT-TOOLS over SUP."
                   (close-shell-tools tools))))
          (quiet-shutdown sup))))))
 
+;;; #18: under a supervisor too, the image's API keys stay out by default.
+(deftest supervised-shell-environment-is-minimal
+  (call-with-parent-variables
+   '(("AGENT_TOOLS_TEST_API_KEY" . "s3cret") ("AGENT_TOOLS_TEST_EXTRA" . "extra"))
+   (lambda ()
+     (let ((show (pick "echo \"[$AGENT_TOOLS_TEST_API_KEY][$AGENT_TOOLS_TEST_EXTRA][${PATH:+path}]\""
+                       "echo [%AGENT_TOOLS_TEST_API_KEY%][%AGENT_TOOLS_TEST_EXTRA%][%PATH:~0,0%path]")))
+       (with-supervised-shell (tools sup root)
+         (ok (has (pick "[][][path]" "[%AGENT_TOOLS_TEST_API_KEY%][%AGENT_TOOLS_TEST_EXTRA%][path]")
+                  (bash tools show))))
+       (with-supervised-shell (tools sup root :inherit-environment '("AGENT_TOOLS_TEST_EXTRA"))
+         (ok (has (pick "[][extra][path]" "[%AGENT_TOOLS_TEST_API_KEY%][extra][path]")
+                  (bash tools show))))))))
+
 (deftest supervised-bash-foreground
   (with-supervised-shell (tools sup root)
     (ok (equal (exit-text "hi" 0) (bash tools "echo hi")) "the H2c text")

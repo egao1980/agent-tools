@@ -53,9 +53,11 @@
    #:shell-tools-max-output
    #:shell-tools-max-jobs
    #:shell-tools-max-job-buffer
+   #:shell-tools-inherit-environment
    #:shell-tools-names
    #:+shell-tool-names+
    #:+shell-environment+
+   #:+shell-inherited-variables+
    #:default-shell
    #:shell-dialect
    #:call-shell-tool

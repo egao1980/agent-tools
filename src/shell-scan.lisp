@@ -25,7 +25,11 @@ counts as not modelled.")
 
 (defparameter +indirect-programs+
   '("eval" "exec" "source" "." "command" "builtin" "env" "sudo" "doas" "su" "nohup"
-    "nice" "timeout" "time" "xargs" "sh" "bash" "dash" "zsh" "ksh" "fish"))
+    "nice" "timeout" "time" "xargs" "sh" "bash" "dash" "zsh" "ksh" "fish"
+    ;; #16, #17: builtins that change what later words mean, and more wrappers.
+    "hash" "alias" "enable" "trap" "shopt" "mksh" "ash" "busybox" "stdbuf" "setsid"
+    "chroot" "flock" "watch" "script" "caffeinate" "arch" "nsenter" "unshare" "runuser"
+    "chrt" "taskset" "ionice"))
 
 (defparameter +writes-every-operand+
   '("rm" "rmdir" "unlink" "touch" "mkdir" "tee" "truncate" "mv" "shred"))
@@ -33,6 +37,18 @@ counts as not modelled.")
 (defparameter +writes-last-operand+ '("cp" "ln" "install"))
 
 (defparameter +find-actions+ '("-exec" "-execdir" "-ok" "-okdir" "-delete"))
+
+(defparameter +system-program-directories+
+  '("/bin" "/usr/bin" "/sbin" "/usr/sbin" "/usr/local/bin" "/usr/local/sbin"
+    "/opt/homebrew/bin" "/opt/homebrew/sbin")
+  "#17: a path-qualified program in one of these is the system's program of
+that base name; any other path-qualified program (./x, /tmp/x) is not modelled.")
+
+(defparameter +sensitive-variables+
+  '("PATH" "CDPATH" "BASH_ENV" "ENV" "SHELLOPTS" "BASHOPTS" "PROMPT_COMMAND"
+    "LD_PRELOAD" "LD_LIBRARY_PATH" "DYLD_INSERT_LIBRARIES" "DYLD_LIBRARY_PATH")
+  "#16: assigning one of these (FOO=…, export FOO=…) changes which program a
+later word runs or where a later cd goes: the scan is not modelled.")
 
 (defparameter +cmd-starred-programs+
   '("cd" "chdir" "pushd" "popd" "del" "erase" "rd" "rmdir" "md" "mkdir" "ren" "rename"
@@ -184,10 +200,12 @@ its quotes) to OUT. → true when it holds an expansion."
     dynamic))
 
 (defun %lex-word (lx)
-  "A word starting at the lexer position (not a metacharacter)."
+  "A word starting at the lexer position (not a metacharacter). An unquoted
+brace expansion ({a,b}, {1..3}) counts as a glob: not static (#16)."
   (let* ((s (%lexer-string lx)) (n (%lexer-end lx)) (start (%lexer-pos lx)) (i start)
          (text (make-array 16 :element-type 'character :adjustable t :fill-pointer 0))
-         (dynamic nil) (glob nil) (tilde nil) (quoted nil))
+         (dynamic nil) (glob nil) (tilde nil) (quoted nil)
+         (braces 0) (brace-list nil))
     (flet ((bad ()
              (setf (%lexer-star lx) t dynamic t i n)))
       (loop while (and (< i n) (not (%metachar-p (char s i))))
@@ -204,17 +222,17 @@ its quotes) to OUT. → true when it holds an expansion."
                       (if (null j)
                           (bad)
                           (progn (setf quoted t)
-                                 (loop for k from (1+ i) below (1- j)
-                                       do (vector-push-extend (char s k) text))
-                                 (setf i j)))))
+                            (loop for k from (1+ i) below (1- j)
+                                  do (vector-push-extend (char s k) text))
+                            (setf i j)))))
                    ((char= c #\")
                     (let ((j (%skip-double s (1+ i) n 0)))
                       (if (null j)
                           (bad)
                           (progn (setf quoted t)
-                                 (when (%double-quoted-text s (1+ i) (1- j) text)
-                                   (setf dynamic t))
-                                 (setf i j)))))
+                            (when (%double-quoted-text s (1+ i) (1- j) text)
+                              (setf dynamic t))
+                            (setf i j)))))
                    ((char= c #\`)
                     (let ((j (%skip-backtick s (1+ i) n)))
                       (if (null j) (bad) (setf dynamic t i j))))
@@ -236,6 +254,19 @@ its quotes) to OUT. → true when it holds an expansion."
                     (incf i))
                    ((and (char= c #\~) (= i start))
                     (setf tilde t)
+                    (vector-push-extend c text)
+                    (incf i))
+                   ;; Brace expansion: an unquoted { with a , or .. before its }.
+                   ((char= c #\{) (incf braces) (vector-push-extend c text) (incf i))
+                   ((and (plusp braces)
+                         (or (char= c #\,)
+                             (and (char= c #\.) (< (1+ i) n) (char= (char s (1+ i)) #\.))))
+                    (setf brace-list t)
+                    (vector-push-extend c text)
+                    (incf i))
+                   ((and (char= c #\}) (plusp braces))
+                    (decf braces)
+                    (when brace-list (setf glob t))
                     (vector-push-extend c text)
                     (incf i))
                    (t (vector-push-extend c text) (incf i))))))
@@ -451,7 +482,8 @@ a ROOT."
               (t (push a out)))))))
 
 (defun %scan-cd (scan args)
-  "Resources for cd ARGS. → the new directory, or :UNKNOWN."
+  "Resources for cd or pushd ARGS. → the new directory, or :UNKNOWN. An
+operand that starts with - or + (an option, a stack entry) is :UNKNOWN."
   (let ((operands (member-if-not (lambda (a)
                                    (and (%word-static-p a)
                                         (member (%word-text a) '("-L" "-P") :test #'string=)))
@@ -461,8 +493,8 @@ a ROOT."
       (pop operands))
     (let ((target (and (= (length operands) 1)
                        (%word-static-p (first operands))
-                       (string/= (%word-text (first operands)) "-")
                        (plusp (length (%word-text (first operands))))
+                       (not (find (char (%word-text (first operands)) 0) "-+"))
                        (%scan-join (%scan-cwd scan) (%word-text (first operands))))))
       (cond ((or (null target) (eq target :unknown))
              (setf (%scan-star scan) t)
@@ -470,35 +502,69 @@ a ROOT."
             (t (%emit scan (concatenate 'string "cd:" (%format-path target (%scan-root scan))))
                target)))))
 
+(defun %program-base (program)
+  "The base name of the argv0 text PROGRAM (after its last /)."
+  (let ((slash (position #\/ program :from-end t)))
+    (if slash (subseq program (1+ slash)) program)))
+
+(defun %system-program-p (program)
+  "PROGRAM (holding a /) names a file in one of +SYSTEM-PROGRAM-DIRECTORIES+."
+  (let ((slash (position #\/ program :from-end t)))
+    (and slash (plusp slash)
+         (member (subseq program 0 slash) +system-program-directories+ :test #'string=)
+         t)))
+
+(defun %sensitive-assignment-p (word)
+  "WORD assigns (NAME=… or NAME+=…) one of +SENSITIVE-VARIABLES+."
+  (let* ((text (%word-text word))
+         (eq (position #\= text)))
+    (and eq (plusp eq)
+         (member (string-right-trim "+" (subseq text 0 eq)) +sensitive-variables+
+                 :test #'string=)
+         t)))
+
 (defun %scan-command (scan words redirections)
   "Emit the resources of one simple command. → (values cd-p directory):
-CD-P when it was a cd, DIRECTORY its target (or :UNKNOWN)."
+CD-P when it was a cd, pushd or popd, DIRECTORY its target (or :UNKNOWN).
+The program tables are looked up by argv0's base name; a path-qualified
+argv0 also gives program:<base> (#17)."
   (let ((cd-p nil) (new nil))
     (when words
       (%emit scan (format nil "bash:~{~a~^ ~}" (mapcar #'%word-display words)))
       (when (some #'%word-dynamic-p words)
         (setf (%scan-star scan) t))
+      (when (some #'%sensitive-assignment-p words)
+        (setf (%scan-star scan) t))
       (let* ((rest (member-if-not #'%word-assignment-p words))
              (argv0 (first rest))
              (args (rest rest)))
         (when argv0
-          (if (%word-dynamic-p argv0)
+          (if (not (%word-static-p argv0))
               (setf (%scan-star scan) t)
-              (let ((program (%word-text argv0)))
+              (let* ((program (%word-text argv0))
+                     (base (%program-base program)))
                 (%emit scan (concatenate 'string "program:" program))
-                (when (member program +indirect-programs+ :test #'string=)
+                (when (string/= base program)
+                  (%emit scan (concatenate 'string "program:" base))
+                  (unless (%system-program-p program)
+                    (setf (%scan-star scan) t)))
+                (when (or (zerop (length base))
+                          (member base +indirect-programs+ :test #'string=))
                   (setf (%scan-star scan) t))
-                (when (and (string= program "find")
+                (when (and (string= base "find")
                            (some (lambda (a) (member (%word-text a) +find-actions+
                                                      :test #'string=))
                                  args))
                   (setf (%scan-star scan) t))
                 (cond
-                  ((string= program "cd")
+                  ;; Builtins: only the bare name changes the shell's directory.
+                  ((member program '("cd" "pushd") :test #'string=)
                    (setf cd-p t new (%scan-cd scan args)))
-                  ((member program +writes-every-operand+ :test #'string=)
+                  ((string= program "popd")
+                   (setf cd-p t new :unknown (%scan-star scan) t))
+                  ((member base +writes-every-operand+ :test #'string=)
                    (dolist (w (%operands args)) (%emit-path scan "write" w)))
-                  ((member program +writes-last-operand+ :test #'string=)
+                  ((member base +writes-last-operand+ :test #'string=)
                    (let ((last (car (last (%operands args)))))
                      (when last (%emit-path scan "write" last))))))))))
     (dolist (r redirections)
@@ -599,11 +665,18 @@ CD-P when it was a cd, DIRECTORY its target (or :UNKNOWN)."
                         (if (and dot (member (subseq argv0 dot) '(".exe" ".com" ".bat" ".cmd")
                                              :test #'string=))
                             (subseq argv0 0 dot)
-                            argv0))))
+                            argv0)))
+             ;; #17: C:\Windows\System32\cmd.exe is cmd; any path-qualified
+             ;; program is not modelled.
+             (separator (position-if (lambda (c) (find c "/\\:")) program :from-end t))
+             (base (if separator (subseq program (1+ separator)) program)))
         (values (append (list (format nil "bash:~{~a~^ ~}" words))
                         (and (plusp (length program))
-                             (list (concatenate 'string "program:" program))))
-                (and (member program +cmd-starred-programs+ :test #'string=) t))))))
+                             (list (concatenate 'string "program:" program)))
+                        (and separator (plusp (length base))
+                             (list (concatenate 'string "program:" base))))
+                (or (and separator t)
+                    (and (member base +cmd-starred-programs+ :test #'string=) t)))))))
 
 (defun %scan-dispatch (command dialect workdir root)
   (let* ((trimmed (%trim-command command))
@@ -628,9 +701,13 @@ CD-P when it was a cd, DIRECTORY its target (or :UNKNOWN)."
 (defun shell-command-resources (command &key (dialect :posix) (workdir ".") root)
   "→ the permission resources of COMMAND (a command line string) for
 AI-AGENT-PROTOCOL rules, in order of appearance, without duplicates:
-\"bash:<words>\" and \"program:<argv0>\" per simple command, \"cd:<path>\",
+\"bash:<words>\" and \"program:<argv0>\" per simple command (plus
+\"program:<base name>\" for a path-qualified argv0), \"cd:<path>\",
 \"read:<path>\", \"write:<path>\" for the paths it changes to, reads or
-writes, and \"*\" (last) when the scan met a construct it does not model.
+writes, and \"*\" (last) when the scan met a construct it does not model:
+expansions, globs and brace expansion, wrappers and eval-like builtins, a
+directory change it cannot follow (pushd/popd/cd outside &&), an assignment to
+PATH, CDPATH and the like, or a program path outside the system directories.
 NIL for a blank or comment-only command. Never signals.
 WORKDIR: root-relative POSIX directory the command starts in; when it is not
 \".\" the first resource is \"cd:<workdir>\". ROOT: the root's absolute POSIX

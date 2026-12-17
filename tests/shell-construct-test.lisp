@@ -38,6 +38,18 @@
                ("NO_COLOR" . "1") ("GIT_TERMINAL_PROMPT" . "0"))
              +shell-environment+)))
 
+(deftest shell-inherit-environment-option
+  (ok (member "PATH" +shell-inherited-variables+ :test #'string=))
+  (ok (notany (lambda (n) (search "KEY" n)) +shell-inherited-variables+))
+  (with-root (root :local)
+    (ok (equal '("FOO" "BAR_*")
+               (shell-tools-inherit-environment
+                (make-shell-tools :root root :inherit-environment '("FOO" "BAR_*")))))
+    (ok (eq t (shell-tools-inherit-environment (make-shell-tools :root root :inherit-environment t))))
+    (ok (typep (failure (make-shell-tools :root root :inherit-environment :all)) 'type-error))
+    (ok (typep (failure (make-shell-tools :root root :inherit-environment '(""))) 'type-error))
+    (ok (typep (failure (make-shell-tools :root root :inherit-environment '(foo))) 'type-error))))
+
 (deftest shell-dialect-from-argv
   (dolist (c '((("/bin/sh" "-c") :posix)
                (("bash" "-lc") :posix)

@@ -32,6 +32,13 @@ Version **0.3.1**: H8c `unit-tools` (0.3.0); 0.3.1 centres a `unit_read` ref win
 | `grep` | **`pattern`**, `path`, `include`, `regex`, `case_insensitive`, `max_results` |
 | `ls` | `path` |
 
+Version **0.5.0** closes four ways past permission rules (#15–#18):
+
+- File tools: the `path:` resource also names the file the call reaches, after in-root symlinks and in its on-disk letter case. `read link/key` gives `("path:link/key" "path:secrets/key")`; `.ENV` on macOS gives `("path:.ENV" "path:.env")`. A deny on either form holds. A reached file that cannot be told adds `"*"`.
+- Shell scanner: brace expansion (`{a,b}`, `{1..3}`), `pushd` / `popd`, options on `cd`, assignments to `PATH`, `CDPATH`, `BASH_ENV` and similar, and builtins such as `hash` and `trap` give `"*"`; `pushd DIR &&` is followed like `cd`. A path-qualified program also gives `program:<base>` and is looked up by base name (`/bin/rm x` → `program:/bin/rm`, `program:rm`, `write:x`); one outside the system directories (`./x`, `/tmp/x`) gives `"*"`.
+- Environment: an unconfined command inherits only `+shell-inherited-variables+` (PATH, HOME, LANG, LC_*, TERM, TMPDIR, USER, LOGNAME, SHELL, TZ and the Windows basics), never API keys. `make-shell-tools :inherit-environment '("NAME" "PREFIX_*")` adds names; `t` passes everything (the 0.4 default) except `BASH_ENV`, `ENV` and `CDPATH`.
+- `read` and `edit` refuse a FIFO, socket or device instead of blocking.
+
 Paths resolve under the root; anything outside it is a `path-outside-root` tool input error. A leading `\` (UNC) or drive letter (`C:`) makes a path absolute, and a segment below the root holding `:` or NUL is refused on every OS. Reads return a `hash: sha256:…` line; pass it back as `expected_hash` for a compare-and-swap write. Edits always write with compare-and-swap against the content they read, and return a unified diff. Calls that write one file (`write`, `edit`, `multi_edit`) run one at a time, even when an agent runs the calls of one step at once: each reads what the previous one wrote (0.4.1, [cl-stack-code#30](https://github.com/egao1980/cl-stack-code/issues/30)). The lock is per path and shared by every `file-tools` source in the image. Permission resources are `path:<relative>` strings.
 
 ## License

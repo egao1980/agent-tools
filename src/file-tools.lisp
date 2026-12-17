@@ -208,6 +208,55 @@ AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR."
                       (loop-finish))))
       (values (if tail (fs:join root rel) root) rel))))
 
+(defun %on-disk-case (tools segments)
+  "SEGMENTS (root-relative, links already followed) with each existing one
+spelled as its directory lists it, so a case-insensitive filesystem gives the
+file's own name (macOS's realpath does this, Windows' does not). From the first
+segment that does not exist the rest is kept as given."
+  (let ((dir (file-tools-root tools)) (out '()) (rest segments))
+    (loop while rest
+          do (let* ((s (first rest))
+                    (path (fs:join dir s)))
+               (unless (or (fs:symlink-p path) (fs:exists-p path))
+                 (return))
+               (let ((names (handler-case (mapcar #'fs:name (fs:iterdir dir))
+                              (fs:path-error () '()))))
+                 (unless (member s names :test #'string=)
+                   (let ((on-disk (find s names :test #'string-equal)))
+                     (when on-disk
+                       (setf s on-disk path (fs:join dir on-disk))))))
+               (push s out)
+               (setf dir path rest (rest rest))))
+    (append (nreverse out) rest)))
+
+(defun %resolved-relative (tools path rel)
+  "REL (the root-relative string RESOLVE-TOOL-PATH gave for PATH) as the
+filesystem reaches it: symlinks in the longest existing prefix followed and
+its segments in their on-disk letter case (pathlib's RESOLVE), the rest kept.
+→ a root-relative string, or NIL when that does not resolve under the root."
+  (if (string= rel ".")
+      "."
+      (let ((root (file-tools-root tools))
+            (rsegs (%root-segments tools))
+            (tail (%segments rel)))
+        (loop for i from (length tail) downto 1
+              for prefix = (if (= i (length tail))
+                               path
+                               (fs:join root (%join-segments (subseq tail 0 i))))
+              when (or (fs:symlink-p prefix) (fs:exists-p prefix))
+                do (let* ((true (or (handler-case (fs:resolve prefix :strict t)
+                                      (fs:path-error () nil))
+                                    ;; A dangling link: where a write would go.
+                                    (handler-case (fs:resolve prefix :strict nil)
+                                      (fs:path-error () nil))))
+                          (full (and true (append (%normalize (%segments (fs:as-posix true)))
+                                                  (nthcdr i tail)))))
+                     (return
+                      (and full (%prefix-p rsegs full)
+                           (let ((rest (nthcdr (length rsegs) full)))
+                             (if rest (%join-segments (%on-disk-case tools rest)) ".")))))
+              finally (return rel)))))
+
 ;;; --- text ------------------------------------------------------------------
 
 (defun %utf8-decode (bytes)
@@ -297,7 +346,10 @@ handler, so OVERWRITE and USE-CURRENT stay available.
   (cond ((fs:directory-p path)
          (%input-error "~a is a directory; ~a" rel directory-hint))
         ((not (fs:exists-p path))
-         (%input-error "~a not found~@[; ~a~]" rel missing-hint))))
+         (%input-error "~a not found~@[; ~a~]" rel missing-hint))
+        ;; A FIFO, socket or device: opening it can block the worker for good.
+        ((not (fs:file-p path))
+         (%input-error "~a is not a regular file (a pipe, socket or device); only text files can be read or edited" rel))))
 
 (defun %tool-read (tools args)
   (let* ((arg (%arg args "file_path" :string :required t))

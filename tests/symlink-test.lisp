@@ -32,3 +32,45 @@
             "ls leaves out a link that resolves outside the root; lnk/ is listed")
         (testing "a link that stays inside the root works"
           (ok (has "inside" (tool tools "read" "file_path" "lnk/a.txt"))))))))
+
+;;; #15: the permission resource names the file the call reaches, so a deny
+;;; on the link's target holds through an in-root link.
+(deftest symlink-inside-root-keeps-deny-rules
+  (with-root (root :local)
+    (make-tree root '(("secrets/key" "topsecret") ("a.txt" "a")))
+    (p:create-symlink (p:join root "link") (p:ensure-directory (p:join root "secrets")))
+    (p:create-symlink (p:join root "alias.txt") (p:join root "secrets/key"))
+    (let ((tools (make-file-tools :root root))
+          (rules (a:coerce-permission-rules
+                  '(("read" "*" :allow) ("write" "*" :allow)
+                    ("read" "path:secrets/*" :deny) ("write" "path:secrets/*" :deny)))))
+      (ok (equal '("path:link/key" "path:secrets/key")
+                 (resources tools "read" "file_path" "link/key"))
+          "the argument form, then the resolved form")
+      (ok (eq :deny (a:permission-rules-effect
+                     rules "read" (resources tools "read" "file_path" "link/key"))))
+      (ok (equal '("path:alias.txt" "path:secrets/key")
+                 (resources tools "read" "file_path" "alias.txt"))
+          "a file link")
+      (ok (equal '("path:link/new.txt" "path:secrets/new.txt")
+                 (resources tools "write" "file_path" "link/new.txt" "content" "x"))
+          "a file that does not exist yet, below a link")
+      (ok (eq :deny (a:permission-rules-effect
+                     rules "write" (resources tools "write" "file_path" "link/new.txt"
+                                              "content" "x"))))
+      (ok (equal '("path:a.txt") (resources tools "read" "file_path" "a.txt"))
+          "no link: one resource"))))
+
+;;; Review 2026-12-17: read on a FIFO blocked its worker for good.
+(deftest read-refuses-special-files
+  (with-root (root :local)
+    (make-tree root '(("a.txt" "a")))
+    (uiop:run-program (list "mkfifo" (uiop:native-namestring
+                                      (merge-pathnames "pipe" (uiop:ensure-directory-pathname
+                                                               (p:as-posix root))))))
+    (let ((tools (make-file-tools :root root)))
+      (let ((c (failure (tool tools "read" "file_path" "pipe"))))
+        (ok (typep c 'a:tool-input-error))
+        (ok (has "not a regular file" (message c))))
+      (ok (typep (failure (tool tools "edit" "file_path" "pipe" "old_string" "a" "new_string" "b"))
+                 'a:tool-input-error)))))

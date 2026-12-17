@@ -29,9 +29,22 @@
 (defparameter +shell-environment+
   '(("TERM" . "dumb") ("PAGER" . "cat") ("GIT_PAGER" . "cat")
     ("NO_COLOR" . "1") ("GIT_TERMINAL_PROMPT" . "0"))
-  "Variables every command gets on top of the parent's environment, before
-the source's own :ENV. They keep pagers, colours and credential prompts out
-of non-interactive runs.")
+  "Variables every command gets on top of the environment it inherits (see
++SHELL-INHERITED-VARIABLES+), before the source's own :ENV. They keep pagers,
+colours and credential prompts out of non-interactive runs.")
+
+(defparameter +shell-inherited-variables+
+  '("PATH" "HOME" "LANG" "LC_*" "TERM" "TMPDIR" "USER" "LOGNAME" "SHELL" "TZ"
+    ;; What Windows programs need to start at all.
+    "SYSTEMROOT" "SYSTEMDRIVE" "WINDIR" "COMSPEC" "PATHEXT" "TEMP" "TMP" "USERPROFILE"
+    "HOMEDRIVE" "HOMEPATH" "APPDATA" "LOCALAPPDATA" "PROGRAMDATA" "PROGRAMFILES"
+    "PROGRAMFILES(X86)" "COMMONPROGRAMFILES" "NUMBER_OF_PROCESSORS" "PROCESSOR_ARCHITECTURE" "OS")
+  "#18: the image's variables an unconfined command inherits by default (a
+trailing * matches a prefix; case-insensitive on Windows). Everything else,
+API keys and tokens included, stays out unless MAKE-SHELL-TOOLS
+:INHERIT-ENVIRONMENT lists it (or is T). BASH_ENV, ENV and CDPATH are never
+inherited: they change what a POSIX shell runs or where cd goes; set them in
+:ENV when a command needs them.")
 
 (defun default-shell ()
   "→ the shell argv prefix used when MAKE-SHELL-TOOLS gets no :SHELL: the
@@ -96,8 +109,13 @@ filesystem (its truename). Commands start here unless workdir says otherwise.")
             :documentation ":POSIX, :CMD or :OPAQUE: how SHELL-COMMAND-RESOURCES
 reads the command line.")
    (env :initarg :env :initform nil :reader shell-tools-env
-        :documentation "Alist (name . value) over the parent's environment and
+        :documentation "Alist (name . value) over the inherited environment and
 +SHELL-ENVIRONMENT+; a NIL value unsets.")
+   (inherit-environment :initarg :inherit-environment :initform nil
+                        :reader shell-tools-inherit-environment
+                        :documentation "#18: which of the image's variables an unconfined
+command inherits: NIL (+SHELL-INHERITED-VARIABLES+ only), a list of more names
+(a trailing * matches a prefix), or T (all of them, the 0.4 behaviour).")
    (needs-approval :initarg :needs-approval :initform t
                    :reader shell-tools-needs-approval
                    :documentation "When true, TOOL-NEEDS-APPROVAL-P is T for
@@ -190,7 +208,7 @@ filesystem by identity)."
     (error 'type-error :datum env
                        :expected-type '(or null (cons (cons string (or null string)) list)))))
 
-(defun make-shell-tools (&key root (executor :auto) shell dialect env
+(defun make-shell-tools (&key root (executor :auto) shell dialect env inherit-environment
                            (needs-approval t) (default-timeout 120000)
                            (max-timeout 600000) (max-output 30000) (max-jobs 8)
                            (max-job-buffer 1000000) (tools +shell-tool-names+)
@@ -200,6 +218,14 @@ CL-STACK-PATHLIB:PATH naming an existing directory).
 EXECUTOR: :AUTO (:PTY on Unix, :PROCESS on Windows), :PTY or :PROCESS; :PTY on
 Windows signals an ERROR. SHELL defaults to (DEFAULT-SHELL); DIALECT to
 (SHELL-DIALECT SHELL). TOOLS selects the exposed tool names.
+Environment (#18): an unconfined command gets only the image's variables named
+in +SHELL-INHERITED-VARIABLES+ (PATH, HOME, LANG, LC_*, TERM, TMPDIR, …), plus
+those INHERIT-ENVIRONMENT lists (names; a trailing * matches a prefix), then
++SHELL-ENVIRONMENT+, then ENV (an alist; a NIL value unsets). API keys and
+tokens in the image's environment do not reach the command unless listed.
+INHERIT-ENVIRONMENT T passes the whole environment (the 0.4 default) except
+BASH_ENV, ENV and CDPATH; anything else than T or a list of non-empty strings
+→ TYPE-ERROR.
 A missing ROOT signals CL-STACK-PATHLIB:PATH-NOT-FOUND; a ROOT that is not a
 directory signals CL-STACK-PATHLIB:PATH-ERROR; a PATH on another filesystem
 than the local one, an unknown tool name, an unknown executor or dialect, or
@@ -245,6 +271,11 @@ unavailable) is per command, SHELL-CONFINEMENT-REFUSED, and nothing runs."
   (check-type max-job-buffer (integer 1))
   (check-type tools list)
   (%check-env env)
+  (unless (or (eq inherit-environment t)
+              (and (listp inherit-environment)
+                   (every (lambda (n) (and (stringp n) (plusp (length n)))) inherit-environment)))
+    (error 'type-error :datum inherit-environment
+                       :expected-type '(or (eql t) list)))
   (when (> default-timeout max-timeout)
     (error "make-shell-tools: :default-timeout ~d is above :max-timeout ~d"
            default-timeout max-timeout))
@@ -279,6 +310,8 @@ unavailable) is per command, SHELL-CONFINEMENT-REFUSED, and nothing runs."
                        :shell (copy-list shell)
                        :dialect (or dialect (shell-dialect shell))
                        :env (copy-alist env)
+                       :inherit-environment
+                       (if (eq inherit-environment t) t (copy-list inherit-environment))
                        :needs-approval needs-approval
                        :default-timeout default-timeout
                        :max-timeout max-timeout
