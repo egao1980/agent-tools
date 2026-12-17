@@ -367,6 +367,40 @@ a NIL value unsets."
       (setf out (cons (cons (car pair) (cdr pair))
                       (remove (car pair) out :key #'car :test #'string=))))))
 
+(defun %environment-name-matches-p (name pattern)
+  "NAME matches PATTERN: equal, or PATTERN ends in * and is a prefix of it;
+case-insensitive on Windows."
+  (let ((test #+(or windows win32) #'char-equal #-(or windows win32) #'char=)
+        (n (length pattern)))
+    (if (and (plusp n) (char= (char pattern (1- n)) #\*))
+        (and (>= (length name) (1- n))
+             (every test (subseq pattern 0 (1- n)) (subseq name 0 (1- n))))
+        (and (= (length name) n) (every test pattern name)))))
+
+(defun %child-environment (tools)
+  "#18: → (values environment unset). ENVIRONMENT: the whole environment of an
+unconfined command, an alist: the image's variables TOOLS inherits (see
+MAKE-SHELL-TOOLS), then %SHELL-OVERRIDES. UNSET: the names of the image's
+variables left out, for executors that merge."
+  (let* ((inherit (shell-tools-inherit-environment tools))
+         (patterns (and (not (eq inherit t)) (append +shell-inherited-variables+ inherit)))
+         (overrides (%shell-overrides tools))
+         (kept '()) (unset '()))
+    (dolist (pair (pty:merge-environment '() :inherit t))
+      (let ((name (car pair)))
+        (if (and (notany (lambda (p) (%environment-name-matches-p name p))
+                         '("BASH_ENV" "ENV" "CDPATH"))
+                 (or (eq inherit t)
+                     (some (lambda (p) (%environment-name-matches-p name p)) patterns)))
+            (push pair kept)
+            (push name unset))))
+    (dolist (o overrides)
+      (setf kept (remove-if (lambda (pair) (%environment-name-matches-p (car pair) (car o)))
+                            kept))
+      (when (cdr o) (push (cons (car o) (cdr o)) kept)))
+    (values (nreverse kept)
+            (remove-if (lambda (name) (assoc name overrides :test #'string=)) (nreverse unset)))))
+
 (defun %cannot-start (tools reason)
   (error 'agent:tool-unavailable
          :message (format nil "the shell ~a cannot start: ~a"
@@ -387,21 +421,16 @@ itself has exited, while a grandchild still runs; otherwise only H."
         (proc:kill h :force t))))
 
 (defun %spawn-handle (tools argv directory)
-  (let ((overrides (%shell-overrides tools)))
+  (let ((env (%child-environment tools)))
     (handler-case
         (ecase (shell-tools-executor tools)
           (:pty
-           (let ((env (remove-if (lambda (e)
-                                   (let ((o (assoc (car e) overrides :test #'string=)))
-                                     (and o (null (cdr o)))))
-                                 (pty:merge-environment (remove nil overrides :key #'cdr)
-                                                        :inherit t))))
-             (pty:spawn-pty argv :directory directory :environment env
-                                 :inherit-environment nil :cols 512 :rows 50)))
+           (pty:spawn-pty argv :directory directory :environment env
+                               :inherit-environment nil :cols 512 :rows 50))
           (:process
            (proc:launch argv :input nil :output nil :error-output :output
                              :element-type :octets :directory directory
-                             :env overrides :env-mode :merge
+                             :env env :env-mode :replace
                              :process-group (%process-groups-p))))
       (pty:pty-spawn-error (c) (%cannot-start tools c))
       (proc:process-error (c) (%cannot-start tools c)))))

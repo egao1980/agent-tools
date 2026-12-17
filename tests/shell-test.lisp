@@ -52,6 +52,42 @@
     (ok (equal (exit-text "42" 0)
                (bash tools (pick "echo $AGENT_TOOLS_X" "echo %AGENT_TOOLS_X%"))))))
 
+(defun call-with-parent-variables (bindings fn)
+  "Run FN with the image's environment holding BINDINGS ((name . value) …),
+restored afterwards."
+  (let ((old (mapcar (lambda (b)
+                       (cons (car b) (process-protocol:environment-variable (car b))))
+                     bindings)))
+    (unwind-protect
+         (progn (dolist (b bindings)
+                  (setf (process-protocol:environment-variable (car b)) (cdr b)))
+           (funcall fn))
+      (dolist (o old)
+        (if (cdr o)
+            (setf (process-protocol:environment-variable (car o)) (cdr o))
+            (process-protocol:unset-environment-variable (car o)))))))
+
+;;; #18: by default a command gets a minimal environment, never the image's
+;;; API keys; :INHERIT-ENVIRONMENT adds names or passes everything.
+(deftest-executors bash-environment-is-minimal
+  (call-with-parent-variables
+   '(("AGENT_TOOLS_TEST_API_KEY" . "s3cret") ("AGENT_TOOLS_TEST_EXTRA" . "extra")
+     ("LC_AGENT_TOOLS_TEST" . "lc") ("BASH_ENV" . "/nonexistent/bash-env"))
+   (lambda ()
+     (let ((show (pick "echo \"[$AGENT_TOOLS_TEST_API_KEY][$AGENT_TOOLS_TEST_EXTRA][$LC_AGENT_TOOLS_TEST][$BASH_ENV][${PATH:+path}][${HOME:+home}]\""
+                       "echo [%AGENT_TOOLS_TEST_API_KEY%][%AGENT_TOOLS_TEST_EXTRA%][%LC_AGENT_TOOLS_TEST%][%BASH_ENV%][%PATH:~0,0%path][%HOME:~0,0%home]")))
+       (with-shell (tools root executor) '()
+         (ok (null (shell-tools-inherit-environment tools)))
+         (ok (equal (exit-text (pick "[][][lc][][path][home]" "[%AGENT_TOOLS_TEST_API_KEY%][%AGENT_TOOLS_TEST_EXTRA%][lc][%BASH_ENV%][path][home]") 0)
+                    (bash tools show))
+             "no key, no unlisted name, no BASH_ENV; PATH, HOME and LC_* pass"))
+       (with-shell (tools root executor :inherit-environment '("AGENT_TOOLS_TEST_EXTRA")) '()
+         (ok (has "[][extra][lc]" (bash tools show)) "a listed name passes"))
+       (with-shell (tools root executor :env '(("AGENT_TOOLS_TEST_API_KEY" . "given"))) '()
+         (ok (has "[given]" (bash tools show)) "the caller's :env still passes"))
+       (with-shell (tools root executor :inherit-environment t) '()
+         (ok (has "[s3cret][extra][lc]" (bash tools show)) "T: the whole environment"))))))
+
 (deftest-executors bash-stdin-is-empty
   (with-shell (tools root executor) '()
     (multiple-value-bind (seconds r)

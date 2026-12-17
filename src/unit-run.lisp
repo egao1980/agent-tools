@@ -692,7 +692,9 @@ TOOLS goes through %START-CONFINED-SHELL-UNIT."
                           :owner (shell-tools-scope tools)
                           :labels (list :tool "bash")
                           :cwd directory
-                          :env (%shell-overrides tools)
+                          :env (multiple-value-bind (env unset) (%child-environment tools)
+                                 ;; The unit merges :ENV over the image's environment: unset the rest (#18).
+                                 (append (mapcar (lambda (name) (cons name nil)) unset) env))
                           :restart :never)
         (sup:scope-closed () (%closed-error "bash"))
         (sup:supervisor-closed () (%closed-error "bash"))

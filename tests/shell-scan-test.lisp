@@ -19,7 +19,7 @@
      ("echo a#b" ("bash:echo a#b" "program:echo"))
      ("FOO=1 BAR=2 make" ("bash:FOO=1 BAR=2 make" "program:make"))
      ("FOO=1" ("bash:FOO=1"))
-     ("./build.sh --fast" ("bash:./build.sh --fast" "program:./build.sh"))
+     ("./build.sh --fast" ("bash:./build.sh --fast" "program:./build.sh" "program:build.sh" "*"))
      ("find . -name '*.lisp'" ("bash:find . -name *.lisp" "program:find")))))
 
 (deftest scan-blank-commands
@@ -187,6 +187,72 @@
      ("find . -name '*.o' -delete" ("bash:find . -name *.o -delete" "program:find" "*"))
      ("find . -exec rm {} ;" ("bash:find . -exec rm {}" "program:find" "*")))))
 
+;;; #16: brace expansion and directory changes other than a tracked cd.
+(deftest scan-brace-expansion-and-pushd
+  (check-resources
+   '(("touch {/tmp/zz,x}" ("bash:touch {/tmp/zz,x}" "program:touch" "*"))
+     ("rm -rf {x,/}" ("bash:rm -rf {x,/}" "program:rm" "*"))
+     ("touch a{1..3}" ("bash:touch a{1..3}" "program:touch" "*"))
+     ("echo x > {a,/tmp/b}" ("bash:echo x" "program:echo" "*"))
+     ("{/bin/rm,x} y" ("bash:{/bin/rm,x} y" "*"))
+     ("touch '{a,b}'" ("bash:touch {a,b}" "program:touch" "write:{a,b}"))
+     ("touch \\{a,b}" ("bash:touch {a,b}" "program:touch" "write:{a,b}"))
+     ("touch {} {a}" ("bash:touch {} {a}" "program:touch" "write:{}" "write:{a}"))
+     ("pushd /tmp && touch f"
+      ("bash:pushd /tmp" "program:pushd" "cd:/tmp" "bash:touch f" "program:touch"
+       "write:/tmp/f"))
+     ("pushd /tmp; touch f"
+      ("bash:pushd /tmp" "program:pushd" "cd:/tmp" "bash:touch f" "program:touch" "*"))
+     ("pushd -n /tmp && touch f"
+      ("bash:pushd -n /tmp" "program:pushd" "bash:touch f" "program:touch" "*"))
+     ("pushd +1 && touch f"
+      ("bash:pushd +1" "program:pushd" "bash:touch f" "program:touch" "*"))
+     ("cd sub && popd && touch f"
+      ("bash:cd sub" "program:cd" "cd:sub" "bash:popd" "program:popd" "bash:touch f"
+       "program:touch" "*"))
+     ("popd" ("bash:popd" "program:popd" "*"))
+     ("cd -e && touch f" ("bash:cd -e" "program:cd" "bash:touch f" "program:touch" "*"))
+     ("CDPATH=/tmp; cd x && touch f"
+      ("bash:CDPATH=/tmp" "bash:cd x" "program:cd" "cd:x" "bash:touch f" "program:touch"
+       "write:x/f" "*"))
+     ("export CDPATH=/tmp" ("bash:export CDPATH=/tmp" "program:export" "*"))
+     ("PATH=. ls" ("bash:PATH=. ls" "program:ls" "*"))
+     ("hash -p /bin/sh ls; ls -c x"
+      ("bash:hash -p /bin/sh ls" "program:hash" "bash:ls -c x" "program:ls" "*")))))
+
+;;; #17: a path-qualified program is looked up by its base name, and a
+;;; program outside the system directories is not modelled.
+(deftest scan-path-qualified-programs
+  (check-resources
+   '(("/bin/sh -c 'touch /tmp/zz'"
+      ("bash:/bin/sh -c touch /tmp/zz" "program:/bin/sh" "program:sh" "*"))
+     ("/usr/bin/env rm x" ("bash:/usr/bin/env rm x" "program:/usr/bin/env" "program:env" "*"))
+     ("/bin/bash -c x" ("bash:/bin/bash -c x" "program:/bin/bash" "program:bash" "*"))
+     ("/bin/rm -rf .git/config"
+      ("bash:/bin/rm -rf .git/config" "program:/bin/rm" "program:rm" "write:.git/config"))
+     ("/usr/bin/tee -a log" ("bash:/usr/bin/tee -a log" "program:/usr/bin/tee" "program:tee"
+                             "write:log"))
+     ("/bin/cp a b" ("bash:/bin/cp a b" "program:/bin/cp" "program:cp" "write:b"))
+     ("./rm x" ("bash:./rm x" "program:./rm" "program:rm" "write:x" "*"))
+     ("../bin/tool" ("bash:../bin/tool" "program:../bin/tool" "program:tool" "*"))
+     ("/tmp/sh -c x" ("bash:/tmp/sh -c x" "program:/tmp/sh" "program:sh" "*"))
+     ("/bin/ls" ("bash:/bin/ls" "program:/bin/ls" "program:ls"))
+     ("/bin/r? x" ("bash:/bin/r? x" "*"))
+     ("busybox rm x" ("bash:busybox rm x" "program:busybox" "*"))))
+  (let ((rules (a:coerce-permission-rules
+                ;; Per resource the last matching rule wins: the catch-all ask comes first,
+                ;; so only the "*" resource falls to it.
+                '(("bash" "*" :ask)
+                  ("bash" "bash:*" :allow) ("bash" "program:*" :allow)
+                  ("bash" "write:*" :allow) ("bash" "write:/*" :deny)
+                  ("bash" "program:rm" :deny)))))
+    (ok (eq :deny (a:permission-rules-effect rules "bash" (scan "/bin/rm x"))))
+    (ok (eq :ask (a:permission-rules-effect rules "bash" (scan "/bin/sh -c 'touch /tmp/zz'"))))
+    (ok (eq :ask (a:permission-rules-effect rules "bash" (scan "touch {/tmp/zz,x}"))))
+    (ok (eq :ask (a:permission-rules-effect rules "bash" (scan "pushd /tmp; touch zz"))))
+    (ok (eq :deny (a:permission-rules-effect rules "bash" (scan "pushd /tmp && touch zz"))))
+    (ok (eq :allow (a:permission-rules-effect rules "bash" (scan "touch a b"))))))
+
 (deftest scan-unmodelled-syntax
   (check-dynamic
    (list "if true; then rm x; fi"
@@ -234,6 +300,9 @@
      ("  dir   /b " ("bash:dir /b" "program:dir"))
      ("GIT.EXE status" ("bash:GIT.EXE status" "program:git"))
      ("npm.cmd test" ("bash:npm.cmd test" "program:npm"))
+     ("C:\\Windows\\System32\\cmd.exe /c del x"
+      ("bash:C:\\Windows\\System32\\cmd.exe /c del x" "program:c:\\windows\\system32\\cmd"
+       "program:cmd" "*"))
      ("echo \"a & b\"" ("bash:echo a & b" "program:echo"))
      ("echo hi > out.txt" ("bash:echo hi > out.txt" "*"))
      ("type a & del a" ("bash:type a & del a" "*"))

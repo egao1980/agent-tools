@@ -208,6 +208,34 @@ AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR."
                       (loop-finish))))
       (values (if tail (fs:join root rel) root) rel))))
 
+(defun %resolved-relative (tools path rel)
+  "REL (the root-relative string RESOLVE-TOOL-PATH gave for PATH) as the
+filesystem reaches it: symlinks in the longest existing prefix followed and
+its segments in their on-disk letter case (pathlib's RESOLVE), the rest kept.
+→ a root-relative string, or NIL when that does not resolve under the root."
+  (if (string= rel ".")
+      "."
+      (let ((root (file-tools-root tools))
+            (rsegs (%root-segments tools))
+            (tail (%segments rel)))
+        (loop for i from (length tail) downto 1
+              for prefix = (if (= i (length tail))
+                               path
+                               (fs:join root (%join-segments (subseq tail 0 i))))
+              when (or (fs:symlink-p prefix) (fs:exists-p prefix))
+                do (let* ((true (or (handler-case (fs:resolve prefix :strict t)
+                                      (fs:path-error () nil))
+                                    ;; A dangling link: where a write would go.
+                                    (handler-case (fs:resolve prefix :strict nil)
+                                      (fs:path-error () nil))))
+                          (full (and true (append (%normalize (%segments (fs:as-posix true)))
+                                                  (nthcdr i tail)))))
+                     (return
+                      (and full (%prefix-p rsegs full)
+                           (let ((rest (nthcdr (length rsegs) full)))
+                             (if rest (%join-segments rest) ".")))))
+              finally (return rel)))))
+
 ;;; --- text ------------------------------------------------------------------
 
 (defun %utf8-decode (bytes)
@@ -297,7 +325,10 @@ handler, so OVERWRITE and USE-CURRENT stay available.
   (cond ((fs:directory-p path)
          (%input-error "~a is a directory; ~a" rel directory-hint))
         ((not (fs:exists-p path))
-         (%input-error "~a not found~@[; ~a~]" rel missing-hint))))
+         (%input-error "~a not found~@[; ~a~]" rel missing-hint))
+        ;; A FIFO, socket or device: opening it can block the worker for good.
+        ((not (fs:file-p path))
+         (%input-error "~a is not a regular file (a pipe, socket or device); only text files can be read or edited" rel))))
 
 (defun %tool-read (tools args)
   (let* ((arg (%arg args "file_path" :string :required t))

@@ -154,13 +154,28 @@ non-empty string."
 
 (defmethod agent:tool-permission-resources ((source file-tools) name arguments
                                             &key context)
-  "→ (\"path:<relative>\") for the file or directory the call touches. Never
-signals: an argument that does not resolve gives (\"path:<argument>\")."
+  "→ (\"path:<relative>\") for the file or directory the call touches, the
+argument's root-relative form; then, when it differs, \"path:<resolved>\" for the
+file the call reaches (in-root symlinks followed, the on-disk letter case on a
+case-insensitive filesystem), so a rule on either form decides (#15); \"*\" last
+when the reached file cannot be told. Never signals: an argument that does not
+resolve gives (\"path:<argument>\")."
   (declare (ignore context))
   (let ((arg (%path-argument name arguments)))
-    (if arg
-        (list (concatenate 'string "path:" (or (%relative-or-nil source arg) arg)))
-        (list "*"))))
+    (if (null arg)
+        (list "*")
+        (multiple-value-bind (path rel)
+            (handler-case (resolve-tool-path source arg)
+              (agent:tool-failure () nil)
+              (fs:path-error () nil))
+          (if (null rel)
+              (list (concatenate 'string "path:" arg))
+              (let ((resolved (handler-case (%resolved-relative source path rel)
+                                (fs:path-error () nil))))
+                (append (list (concatenate 'string "path:" rel))
+                        (cond ((null resolved) (list "*"))
+                              ((string/= resolved rel)
+                               (list (concatenate 'string "path:" resolved)))))))))))
 
 (defmethod agent:tool-instruction-paths ((source file-tools) name arguments
                                          &key context)
