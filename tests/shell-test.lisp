@@ -82,7 +82,7 @@ restored afterwards."
                     (bash tools show))
              "no key, no unlisted name, no BASH_ENV; PATH, HOME and LC_* pass"))
        (with-shell (tools root executor :inherit-environment '("AGENT_TOOLS_TEST_EXTRA")) '()
-         (ok (has "[][extra][lc]" (bash tools show)) "a listed name passes"))
+         (ok (has (pick "[][extra][lc]" "[%AGENT_TOOLS_TEST_API_KEY%][extra][lc]") (bash tools show)) "a listed name passes"))
        (with-shell (tools root executor :env '(("AGENT_TOOLS_TEST_API_KEY" . "given"))) '()
          (ok (has "[given]" (bash tools show)) "the caller's :env still passes"))
        (with-shell (tools root executor :inherit-environment t) '()

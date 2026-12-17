@@ -208,6 +208,27 @@ AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR."
                       (loop-finish))))
       (values (if tail (fs:join root rel) root) rel))))
 
+(defun %on-disk-case (tools segments)
+  "SEGMENTS (root-relative, links already followed) with each existing one
+spelled as its directory lists it, so a case-insensitive filesystem gives the
+file's own name (macOS's realpath does this, Windows' does not). From the first
+segment that does not exist the rest is kept as given."
+  (let ((dir (file-tools-root tools)) (out '()) (rest segments))
+    (loop while rest
+          do (let* ((s (first rest))
+                    (path (fs:join dir s)))
+               (unless (or (fs:symlink-p path) (fs:exists-p path))
+                 (return))
+               (let ((names (handler-case (mapcar #'fs:name (fs:iterdir dir))
+                              (fs:path-error () '()))))
+                 (unless (member s names :test #'string=)
+                   (let ((on-disk (find s names :test #'string-equal)))
+                     (when on-disk
+                       (setf s on-disk path (fs:join dir on-disk))))))
+               (push s out)
+               (setf dir path rest (rest rest))))
+    (append (nreverse out) rest)))
+
 (defun %resolved-relative (tools path rel)
   "REL (the root-relative string RESOLVE-TOOL-PATH gave for PATH) as the
 filesystem reaches it: symlinks in the longest existing prefix followed and
@@ -233,7 +254,7 @@ its segments in their on-disk letter case (pathlib's RESOLVE), the rest kept.
                      (return
                       (and full (%prefix-p rsegs full)
                            (let ((rest (nthcdr (length rsegs) full)))
-                             (if rest (%join-segments rest) ".")))))
+                             (if rest (%join-segments (%on-disk-case tools rest)) ".")))))
               finally (return rel)))))
 
 ;;; --- text ------------------------------------------------------------------
