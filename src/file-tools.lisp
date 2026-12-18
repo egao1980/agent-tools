@@ -125,6 +125,16 @@ a TOOL-INPUT-ERROR when REQUIRED. TYPE: :STRING, :BOOLEAN (JSON false is NIL),
 
 ;;; --- paths -----------------------------------------------------------------
 
+(defvar *file-tool-access-hook* nil
+  "Test seam: NIL or a function of (TOOLS RELATIVE), called after a path
+argument passed its checks and before the tool touches the filesystem (also
+before grep reads each file and before a walk enters a directory). A test
+binds it to swap a file or directory for a symlink in that gap.")
+
+(defun %access-hook (tools rel)
+  (when *file-tool-access-hook*
+    (funcall *file-tool-access-hook* tools rel)))
+
 (defun %segments (string)
   "Non-empty segments of STRING split at / (and \\, which pathlib's POSIX
 parser also treats as a separator)."
@@ -206,7 +216,9 @@ AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR."
                         (%outside tools designator)))
                      ((not (fs:exists-p prefix))
                       (loop-finish))))
-      (values (if tail (fs:join root rel) root) rel))))
+      (progn
+        (%access-hook tools rel)
+        (values (if tail (fs:join root rel) root) rel)))))
 
 (defun %on-disk-case (tools segments)
   "SEGMENTS (root-relative, links already followed) with each existing one
@@ -585,6 +597,7 @@ directory symlink."
       (declare (ignore name))
       (cond (dir-p
              (unless link-p
+               (%access-hook tools rel)
                (%walk-files tools path rel (%dir-matcher tools path rel matcher) fn)))
             ((fs:file-p path)
              (funcall fn path rel))))))
@@ -660,7 +673,7 @@ directory symlink."
           (loop for (r . p) in files
                 when (or (null inc)
                          (fs:ignore-path-p inc (if dir-p (%below r rel) (%entry-name p))))
-                  do (let* ((bytes (fs:read-bytes p))
+                  do (let* ((bytes (progn (%access-hook tools r) (fs:read-bytes p)))
                             (text (and (not (%binary-p bytes)) (%utf8-decode bytes))))
                        (when text
                          (loop for line across (%split-lines text)

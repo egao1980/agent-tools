@@ -13,6 +13,7 @@
                     (#:ss #:supervisor-protocol/search)
                     (#:sc #:compute-protocol))
   (:export
+   #:*file-tool-access-hook*
    ;; tool source
    #:file-tools
    #:file-tools-p

@@ -63,6 +63,7 @@
                (:file "schema-test")
                (:file "paths-test")
                (:file "symlink-test" :if-feature (:not (:or :windows :win32)))
+               (:file "symlink-race-test" :if-feature (:not (:or :windows :win32)))
                (:file "read-test")
                (:file "write-test")
                (:file "edit-test")
