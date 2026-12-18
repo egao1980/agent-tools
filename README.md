@@ -32,6 +32,13 @@ Version **0.3.1**: H8c `unit-tools` (0.3.0); 0.3.1 centres a `unit_read` ref win
 | `grep` | **`pattern`**, `path`, `include`, `regex`, `case_insensitive`, `max_results` |
 | `ls` | `path` |
 
+Version **0.6.0** needs cl-stack-pathlib 0.16.0. Every read, write and listing goes through its operations beneath the root (#23): a file or directory swapped for a symlink after the path check no longer takes the call out of the root. On SBCL on macOS and Linux this is race-free (an `openat` / `O_NOFOLLOW` walk). Elsewhere (other Lisps, Windows) the local backend refuses every symlink in a path, also one that stays inside the root. Other changes for callers:
+- an absolute link target must spell the root as the kernel reports it (`/private/var/...` on macOS); a link that reached the root through another spelling was followed and is now refused as outside;
+- grep skips a file that turns into something else (a link out, a FIFO) while it walks; with a file `path` it reports it;
+- `*file-tool-access-hook*` (exported test seam) runs between the path checks and the filesystem call.
+
+Known gap: a hard link to a file outside the root reads that file (a write replaces the name and leaves the outside file alone).
+
 Version **0.5.1** needs cl-stack-pathlib 0.15.1 and uses only its exports (`local-filesystem`, `utf8-encode`); a test fails on any `pkg::name` in `src/` or `tests/` (#24).
 
 Version **0.5.0** closes four ways past permission rules (#15–#18):

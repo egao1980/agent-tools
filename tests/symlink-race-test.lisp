@@ -141,3 +141,64 @@ secret.txt with secret text."
            (r (with-swap ("sub" root "sub" (p:ensure-directory outside))
                 (result-or-failure (lambda () (tool tools "grep" "pattern" "secret"))))))
       (ok (not (has "outside-secret" r)) "nothing below a directory swapped before the walk enters it"))))
+
+;;; Neighbours of #23.
+
+(defun native (root rel)
+  (uiop:native-namestring (merge-pathnames rel (uiop:ensure-directory-pathname (p:as-posix root)))))
+
+(deftest swap-in-a-fifo
+  (with-race-trees (root outside)
+    (let ((tools (make-file-tools :root root))
+          (done nil))
+      (let ((*file-tool-access-hook*
+              (lambda (tools r)
+                (declare (ignore tools))
+                (when (and (not done) (string= r "a.txt"))
+                  (setf done t)
+                  (p:rename-path (p:join root "a.txt") (p:join root "a.txt.orig"))
+                  (uiop:run-program (list "mkfifo" (native root "a.txt")))))))
+        (let ((c (failure (tool tools "read" "file_path" "a.txt"))))
+          (ok done)
+          (ok (typep c 'a:tool-input-error) "refused, the read does not block on the FIFO")
+          (ok (has "regular file" (message c))))))))
+
+(deftest dotdot-after-a-link-is-lexical
+  (with-race-trees (root outside)
+    (p:create-symlink (p:join root "out") (p:ensure-directory outside))
+    (let ((tools (make-file-tools :root root)))
+      (ok (has "inside" (tool tools "read" "file_path" "out/../a.txt"))
+          "out/../a.txt is a.txt of the root, never ../a.txt of the link's target"))))
+
+(deftest root-that-is-a-link
+  (with-race-trees (root outside)
+    (let ((alias (p:join (p:parent outside) (format nil "alias-~36R" (random (expt 36 6))))))
+      (p:create-symlink alias root)
+      (unwind-protect
+           (let ((tools (make-file-tools :root (p:ensure-directory alias))))
+             (p:create-symlink (p:join root "out") (p:ensure-directory outside))
+             (ok (has "inside" (tool tools "read" "file_path" "sub/a.txt")))
+             (ok (refused-p (failure (tool tools "read" "file_path" "out/secret.txt")))))
+        (p:unlink alias)))))
+
+(deftest case-folded-link-name
+  (with-race-trees (root outside)
+    (p:create-symlink (p:join root "out") (p:ensure-directory outside))
+    (if (not (probe-file (native root "OUT")))
+        (skip "case-sensitive filesystem")
+        (let ((tools (make-file-tools :root root)))
+          (ok (refused-p (failure (tool tools "read" "file_path" "OUT/secret.txt")))
+              "another spelling of a link out is refused too")
+          (ok (refused-p (failure (tool tools "write" "file_path" "OUT/new.txt" "content" "x"))))
+          (ok (not (exists-at outside "new.txt")))))))
+
+(deftest hard-link-to-outside-file
+  (with-race-trees (root outside)
+    (uiop:run-program (list "ln" (native outside "secret.txt") (native root "hard.txt")))
+    (let ((tools (make-file-tools :root root)))
+      (ok (has "outside-secret" (tool tools "read" "file_path" "hard.txt"))
+          "known gap: a hard link is the same file; read sees its content")
+      (tool tools "write" "file_path" "hard.txt" "content" "replaced")
+      (ok (equal "outside-secret" (text-at outside "secret.txt"))
+          "a write replaces the name; the outside file keeps its content")
+      (ok (equal "replaced" (text-at root "hard.txt"))))))
