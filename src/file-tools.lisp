@@ -125,6 +125,16 @@ a TOOL-INPUT-ERROR when REQUIRED. TYPE: :STRING, :BOOLEAN (JSON false is NIL),
 
 ;;; --- paths -----------------------------------------------------------------
 
+(defvar *file-tool-access-hook* nil
+  "Test seam: NIL or a function of (TOOLS RELATIVE), called after a path
+argument passed its checks and before the tool touches the filesystem (also
+before grep reads each file and before a walk enters a directory). A test
+binds it to swap a file or directory for a symlink in that gap.")
+
+(defun %access-hook (tools rel)
+  (when *file-tool-access-hook*
+    (funcall *file-tool-access-hook* tools rel)))
+
 (defun %segments (string)
   "Non-empty segments of STRING split at / (and \\, which pathlib's POSIX
 parser also treats as a separator)."
@@ -206,7 +216,41 @@ AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR."
                         (%outside tools designator)))
                      ((not (fs:exists-p prefix))
                       (loop-finish))))
-      (values (if tail (fs:join root rel) root) rel))))
+      (progn
+        (%access-hook tools rel)
+        (values (if tail (fs:join root rel) root) rel)))))
+
+;;; Every byte read or written, and every listing, goes through pathlib's
+;;; operations beneath the root (#23): the path checks above give the error
+;;; messages, the beneath call is what keeps a symlink swapped in after them
+;;; from taking the call out of the root.
+
+(defun %confine (tools designator thunk)
+  "Call THUNK, a pathlib call beneath the root. PATH-ESCAPE becomes
+PATH-OUTSIDE-ROOT; a missing path or other path error (the tree changed after
+the checks) a TOOL-INPUT-ERROR. CONTENT-HASH-MISMATCH and
+UNSUPPORTED-OPERATION (a read-only backend) are left to their handlers."
+  (handler-bind ((fs:path-error
+                   (lambda (c)
+                     (typecase c
+                       ((or fs:content-hash-mismatch fs:unsupported-operation) nil)
+                       (fs:path-escape (%outside tools designator))
+                       (fs:path-not-found (%input-error "~a not found; check the path with ls or glob" designator))
+                       (t (%input-error "~a: ~a" designator
+                                        (or (fs:path-error-message c) (princ-to-string c))))))))
+    (funcall thunk)))
+
+(defmacro %confined ((tools designator) &body body)
+  `(%confine ,tools ,designator (lambda () ,@body)))
+
+(defun %read-beneath (tools rel)
+  "Octets of the regular file REL, read beneath the root."
+  (%confined (tools rel) (values (fs:read-bytes-beneath (file-tools-root tools) rel))))
+
+(defun %read-beneath-or-nil (tools rel)
+  "Octets of REL beneath the root, or NIL when it cannot be read there."
+  (handler-case (values (fs:read-bytes-beneath (file-tools-root tools) rel))
+    (fs:path-error () nil)))
 
 (defun %on-disk-case (tools segments)
   "SEGMENTS (root-relative, links already followed) with each existing one
@@ -324,10 +368,10 @@ is dropped."
 
 ;;; --- CAS write -------------------------------------------------------------
 
-(defun %cas-write (path rel text expected)
-  "Atomic write of TEXT to PATH, compare-and-swap on EXPECTED (NIL: blind).
-A mismatch signals STALE-FILE-ERROR inside pathlib's CONTENT-HASH-MISMATCH
-handler, so OVERWRITE and USE-CURRENT stay available.
+(defun %cas-write (tools rel text expected)
+  "Atomic write of TEXT to REL beneath the root, compare-and-swap on EXPECTED
+(NIL: blind). A mismatch signals STALE-FILE-ERROR inside pathlib's
+CONTENT-HASH-MISMATCH handler, so OVERWRITE and USE-CURRENT stay available.
 → (values new-hash written-p)."
   (handler-bind ((fs:content-hash-mismatch
                    (lambda (c)
@@ -335,9 +379,9 @@ handler, so OVERWRITE and USE-CURRENT stay available.
                        (error 'stale-file-error
                               :path rel :expected expected :actual actual
                               :message (%stale-message rel expected actual))))))
-    (multiple-value-bind (p hash written-p)
-        (fs:write-text path text :atomic t :expected-hash expected)
-      (declare (ignore p))
+    (multiple-value-bind (hash written-p)
+        (%confined (tools rel)
+                   (fs:write-text-beneath (file-tools-root tools) rel text :expected-hash expected))
       (values hash written-p))))
 
 ;;; --- read ------------------------------------------------------------------
@@ -358,7 +402,7 @@ handler, so OVERWRITE and USE-CURRENT stay available.
          (limit (min (%arg args "limit" :integer :default cap) cap)))
     (multiple-value-bind (path rel) (resolve-tool-path tools arg :allow-root nil)
       (%require-file path rel "use ls to list it" "check the path with ls or glob")
-      (let* ((bytes (fs:read-bytes path))
+      (let* ((bytes (%read-beneath tools rel))
              (hash (fs:octets-hash bytes)))
         (when (%binary-p bytes)
           (%input-error "~a looks binary (NUL byte); read only shows text files" rel))
@@ -400,7 +444,7 @@ handler, so OVERWRITE and USE-CURRENT stay available.
       (%with-path-lock (path)
         (when (fs:directory-p path)
           (%input-error "~a is a directory; write needs a file path" rel))
-        (multiple-value-bind (hash written-p) (%cas-write path rel content expected)
+        (multiple-value-bind (hash written-p) (%cas-write tools rel content expected)
           (if written-p
               (format nil "Wrote ~a (~d bytes)~%hash: ~a" rel (fs:utf8-length content) hash)
               ;; Only when a caller chose pathlib's USE-CURRENT.
@@ -462,7 +506,7 @@ write against the digest of the content read, under the path's write lock
     (multiple-value-bind (old-text text total new-hash)
         (%with-path-lock (path)
           (%require-file path rel "edit needs a file" "use write to create a new file")
-          (let* ((bytes (fs:read-bytes path))
+          (let* ((bytes (%read-beneath tools rel))
                  (hash (fs:octets-hash bytes))
                  (old-text (%decode-text bytes rel)))
             (when (and expected (string/= expected hash))
@@ -474,7 +518,7 @@ write against the digest of the content read, under the path's write lock
                     do (multiple-value-bind (next n) (%apply-edit text old new all rel index)
                          (setf text next)
                          (incf total n)))
-              (values old-text text total (%cas-write path rel text hash)))))
+              (values old-text text total (%cas-write tools rel text hash)))))
       ;; The diff outside the lock: the next writer need not wait for it.
       (format nil "Edited ~a: ~d replacement~:p~%--- a/~a~%+++ b/~a~%~ahash: ~a"
               rel total rel rel
@@ -537,7 +581,8 @@ files under :AUTO, the given matcher, or NIL."
                (dolist (nm '(".gitignore" ".ignore") m)
                  (let ((f (fs:join dir-path nm)))
                    (when (and (fs:file-p f) (not (fs:directory-p f)))
-                     (let ((text (%utf8-decode (fs:read-bytes f))))
+                     (let* ((bytes (%read-beneath-or-nil tools (%rel-join dir-rel nm)))
+                            (text (and bytes (%utf8-decode bytes))))
                        (when text
                          (setf m (if m
                                      (fs:merge-ignore m (fs:parse-ignore text :base base))
@@ -558,21 +603,28 @@ every directory down to DIR-REL."
 
 (defun %entries (tools dir-path dir-rel matcher)
   "→ list of (name path rel dir-p link-p) directly in DIR, without .git/,
-ignored entries and symlinks that resolve outside the root."
-  (let ((seen (make-hash-table :test #'equal))
+ignored entries and symlinks that resolve outside the root. Listed beneath
+the root: a DIR swapped for a link out of it signals PATH-OUTSIDE-ROOT."
+  (let ((root (file-tools-root tools))
+        (seen (make-hash-table :test #'equal))
         (out '()))
-    (dolist (e (fs:iterdir dir-path) (nreverse out))
-      (let ((name (%entry-name e)))
+    (dolist (e (%confined (tools dir-rel) (values (fs:iterdir-beneath root dir-rel)))
+               (nreverse out))
+      (destructuring-bind (name . kind) e
         (unless (or (zerop (length name)) (gethash name seen))
           (setf (gethash name seen) t)
-          ;; File form: SYMLINK-P on a directory-form entry is NIL
-          ;; (cl-stack-pathlib#23).
           (let* ((path (fs:join dir-path name))
                  (rel (%rel-join dir-rel name))
-                 (link-p (fs:symlink-p path))
-                 (dir-p (fs:directory-p path)))
-            (unless (or (and dir-p (string= name ".git"))
-                        (and link-p (not (%inside-root-p tools path)))
+                 (link-p (eq kind :symlink))
+                 ;; A link: the kind of what it reaches beneath the root.
+                 (target (if link-p
+                             (handler-case (fs:file-stat-kind (values (fs:stat-beneath root rel)))
+                               (fs:path-escape () :outside)
+                               (fs:path-error () :dangling))
+                             kind))
+                 (dir-p (eq target :directory)))
+            (unless (or (eq target :outside)
+                        (and dir-p (string= name ".git"))
                         (and matcher
                              (eq :ignored (fs:ignore-path-status matcher rel :directory dir-p))))
               (push (list name path rel dir-p link-p) out))))))))
@@ -585,6 +637,7 @@ directory symlink."
       (declare (ignore name))
       (cond (dir-p
              (unless link-p
+               (%access-hook tools rel)
                (%walk-files tools path rel (%dir-matcher tools path rel matcher) fn)))
             ((fs:file-p path)
              (funcall fn path rel))))))
@@ -660,8 +713,14 @@ directory symlink."
           (loop for (r . p) in files
                 when (or (null inc)
                          (fs:ignore-path-p inc (if dir-p (%below r rel) (%entry-name p))))
-                  do (let* ((bytes (fs:read-bytes p))
-                            (text (and (not (%binary-p bytes)) (%utf8-decode bytes))))
+                  do (let* ((bytes (progn
+                                     (%access-hook tools r)
+                                     ;; Below a directory a file that changed under the walk is
+                                     ;; skipped; a file named by the path argument is reported.
+                                     (if dir-p
+                                         (%read-beneath-or-nil tools r)
+                                         (%read-beneath tools r))))
+                            (text (and bytes (not (%binary-p bytes)) (%utf8-decode bytes))))
                        (when text
                          (loop for line across (%split-lines text)
                                for i from 1
