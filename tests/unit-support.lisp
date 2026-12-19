@@ -21,18 +21,27 @@
                                        (when r (invoke-restart r))))))
      (sup:shutdown-supervisor sup :grace 0.5 :force-grace 1))))
 
+(define-condition child-lisp-unsupported (error) ()
+  (:report (lambda (c s)
+             (declare (ignore c))
+             (format s "starting a child ~a image is not supported by these tests"
+                     (lisp-implementation-type))))
+  (:documentation "LISP-ARGV has no command line for this Lisp."))
+
 (defun call-with-units (fn &key (state t) supervisor-keys tool-keys)
-  (call-with-state-dir
-   (lambda (dir)
-     (let* ((sup (apply #'sup:make-supervisor :exit-hook nil
-                        (append (and state (list :state-directory dir)) supervisor-keys)))
-            (tools nil))
-       (unwind-protect
-            (progn
-              (setf tools (apply #'make-unit-tools :supervisor sup tool-keys))
-              (funcall fn tools sup dir))
-         (when tools (ignore-errors (close-unit-tools tools)))
-         (quiet-shutdown sup))))))
+  (handler-case
+      (call-with-state-dir
+       (lambda (dir)
+         (let* ((sup (apply #'sup:make-supervisor :exit-hook nil
+                            (append (and state (list :state-directory dir)) supervisor-keys)))
+                (tools nil))
+           (unwind-protect
+                (progn
+                  (setf tools (apply #'make-unit-tools :supervisor sup tool-keys))
+                  (funcall fn tools sup dir))
+             (when tools (ignore-errors (close-unit-tools tools)))
+             (quiet-shutdown sup)))))
+    (child-lisp-unsupported (c) (skip (princ-to-string c)))))
 
 (defmacro with-units ((tools sup &key (state t) supervisor-keys tool-keys) &body body)
   "BODY with SUP a fresh supervisor (a temp state directory DIR unless :STATE NIL;
@@ -86,15 +95,25 @@ STDERR-P), then returning; wait for it and its log unless WAIT is NIL."
                               :done)))
 
 (defun lisp-argv (&rest forms)
-  "argv running this SBCL with no init files, evaluating FORMS (strings)."
-  (append (list (uiop:native-namestring sb-ext:*runtime-pathname*)
-                "--core" (uiop:native-namestring sb-ext:*core-pathname*)
-                "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
-          (loop for f in forms append (list "--eval" f))))
+  "argv running this Lisp (SBCL or Miser) with no init files, evaluating FORMS
+(strings), then exiting. Elsewhere signals CHILD-LISP-UNSUPPORTED, which
+WITH-UNITS turns into a skip."
+  (let ((evals (loop for f in forms append (list "--eval" f))))
+    (declare (ignorable evals))
+    #+sbcl (append (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+                         "--core" (uiop:native-namestring sb-ext:*core-pathname*)
+                         "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
+                   evals)
+    #+miser (cons (uiop:native-namestring (miser-sys:executable-pathname)) evals)
+    #-(or sbcl miser) (error 'child-lisp-unsupported)))
 
 (defun sleeper-argv (seconds) (lisp-argv (format nil "(sleep ~d)" seconds)))
 
-(defun exit-argv (code) (lisp-argv (format nil "(sb-ext:exit :code ~d :abort t)" code)))
+(defun exit-argv (code)
+  (lisp-argv (format nil #+sbcl "(sb-ext:exit :code ~d :abort t)"
+                     #+miser "(miser-sys:exit :code ~d :abort t)"
+                     #-(or sbcl miser) "~d"
+                     code)))
 
 (defun echo-argv ()
   (lisp-argv "(loop for l = (read-line *standard-input* nil) while l do (write-line l) (finish-output))"))
