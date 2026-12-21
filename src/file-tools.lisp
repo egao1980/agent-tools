@@ -176,14 +176,12 @@ parser also treats as a separator)."
              (> (length designator) 1)
              (char= (char designator 1) #\:)))))
 
-(defun resolve-tool-path (tools designator &key (allow-root t))
-  "Resolve the path argument DESIGNATOR (a string: relative to the root, or
-absolute and under it; / and \\ both separate segments) on TOOLS.
-→ (values path relative) where PATH is an absolute CL-STACK-PATHLIB:PATH and
-RELATIVE the root-relative POSIX string (\".\" for the root itself). Outside the root signals PATH-OUTSIDE-ROOT; an
-empty string, a NUL, a segment below the root holding ':' (a drive or
-stream designator), or the root when ALLOW-ROOT is NIL, signals
-AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR."
+(defun %resolve-path (tools designator &key (allow-root t))
+  "The checks of RESOLVE-TOOL-PATH without the access hook. For the permission
+check and AGENTS.md discovery (source.lisp), which must see the tree as it is:
+they are not the tool's own access, so a test hook that changes the tree in the
+gap before the operation must not run there (#29). Same values and signals as
+RESOLVE-TOOL-PATH."
   (unless (stringp designator)
     (%input-error "the path must be a string, got ~a" (%describe-value designator)))
   (when (zerop (length designator))
@@ -216,9 +214,20 @@ AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR."
                         (%outside tools designator)))
                      ((not (fs:exists-p prefix))
                       (loop-finish))))
-      (progn
-        (%access-hook tools rel)
-        (values (if tail (fs:join root rel) root) rel)))))
+      (values (if tail (fs:join root rel) root) rel))))
+
+(defun resolve-tool-path (tools designator &key (allow-root t))
+  "Resolve the path argument DESIGNATOR (a string: relative to the root, or
+absolute and under it; / and \\ both separate segments) on TOOLS.
+→ (values path relative) where PATH is an absolute CL-STACK-PATHLIB:PATH and
+RELATIVE the root-relative POSIX string (\".\" for the root itself). Outside the root signals PATH-OUTSIDE-ROOT; an
+empty string, a NUL, a segment below the root holding ':' (a drive or
+stream designator), or the root when ALLOW-ROOT is NIL, signals
+AI-AGENT-PROTOCOL:TOOL-INPUT-ERROR. After the checks it calls
+*FILE-TOOL-ACCESS-HOOK*."
+  (multiple-value-bind (path rel) (%resolve-path tools designator :allow-root allow-root)
+    (%access-hook tools rel)
+    (values path rel)))
 
 ;;; Every byte read or written, and every listing, goes through pathlib's
 ;;; operations beneath the root (#23): the path checks above give the error
@@ -243,9 +252,15 @@ UNSUPPORTED-OPERATION (a read-only backend) are left to their handlers."
 (defmacro %confined ((tools designator) &body body)
   `(%confine ,tools ,designator (lambda () ,@body)))
 
-(defun %read-beneath (tools rel)
-  "Octets of the regular file REL, read beneath the root."
-  (%confined (tools rel) (values (fs:read-bytes-beneath (file-tools-root tools) rel))))
+(defun %read-beneath (tools rel &key check)
+  "Octets of the regular file REL, read beneath the root. CHECK: NIL or a
+function of pathlib's root-relative resolved string (the file the read actually
+reached, see %REACH-CHECK), called before the octets are returned; it refuses
+the call by signalling."
+  (multiple-value-bind (bytes resolved)
+      (%confined (tools rel) (fs:read-bytes-beneath (file-tools-root tools) rel))
+    (when check (funcall check resolved))
+    bytes))
 
 (defun %read-beneath-or-nil (tools rel)
   "Octets of REL beneath the root, or NIL when it cannot be read there."
@@ -300,6 +315,51 @@ its segments in their on-disk letter case (pathlib's RESOLVE), the rest kept.
                            (let ((rest (nthcdr (length rsegs) full)))
                              (if rest (%join-segments (%on-disk-case tools rest)) ".")))))
               finally (return rel)))))
+
+;;; --- the permission check's resources (#29) -----------------------------------
+;;;
+;;; In an agent run the permission decision saw the "path:" resources of
+;;; TOOL-PERMISSION-RESOURCES (source.lisp). An in-root link retargeted after
+;;; that decision would make the beneath call reach another file. read, write,
+;;; edit and multi_edit compare the path pathlib reports it reached with those
+;;; resources and refuse a mismatch with PATH-CHANGED-ERROR.
+
+(defvar *checked-resources* nil
+  "The permission resources of the run's decision for the file tool call running
+on this thread (AI-AGENT-PROTOCOL:AGENT-INVOCATION-PERMISSION-RESOURCES), or NIL
+when no check ran. Bound only by %CALL-FILE-TOOL, on the thread that runs the
+tool.")
+
+(defun %resource-paths (resources)
+  "The paths of the \"path:<p>\" strings in RESOURCES, in order."
+  (loop for r in resources
+        when (and (stringp r) (> (length r) 5) (string= "path:" r :end2 5))
+          collect (subseq r 5)))
+
+(defun %reached-allowed-p (tools paths reached)
+  "REACHED, pathlib's root-relative resolved string, is one of PATHS: STRING=
+as given, or after the on-disk-case normalisation the permission check applied
+(%ON-DISK-CASE, as in %RESOLVED-RELATIVE)."
+  (or (member reached paths :test #'string=)
+      (and (string/= reached ".")
+           (member (%join-segments (%on-disk-case tools (%segments reached)))
+                   paths :test #'string=))
+      nil))
+
+(defun %reach-check (tools)
+  "NIL when *CHECKED-RESOURCES* is NIL or holds \"*\" (no comparison, as in
+0.6.0); else a function of pathlib's root-relative resolved string that signals
+PATH-CHANGED-ERROR unless it is the path of one of the \"path:\" resources. For
+the :CHECK of %READ-BENEATH and %CAS-WRITE in read, write, edit and multi_edit."
+  (let ((resources *checked-resources*))
+    (when (and resources (not (member "*" resources :test #'equal)))
+      (let* ((paths (%resource-paths resources))
+             (checked (first paths)))
+        (lambda (reached)
+          (unless (%reached-allowed-p tools paths reached)
+            (error 'path-changed-error
+                   :checked checked :reached reached
+                   :message (%path-changed-text checked reached))))))))
 
 ;;; --- text ------------------------------------------------------------------
 
@@ -368,10 +428,13 @@ is dropped."
 
 ;;; --- CAS write -------------------------------------------------------------
 
-(defun %cas-write (tools rel text expected)
+(defun %cas-write (tools rel text expected &key check)
   "Atomic write of TEXT to REL beneath the root, compare-and-swap on EXPECTED
 (NIL: blind). A mismatch signals STALE-FILE-ERROR inside pathlib's
 CONTENT-HASH-MISMATCH handler, so OVERWRITE and USE-CURRENT stay available.
+CHECK: NIL or a function of the root-relative resolved string, passed to
+pathlib's :CHECK (called after the walk, before anything is created or written;
+a signal from it leaves the tree unchanged), see %REACH-CHECK.
 → (values new-hash written-p)."
   (handler-bind ((fs:content-hash-mismatch
                    (lambda (c)
@@ -381,7 +444,8 @@ CONTENT-HASH-MISMATCH handler, so OVERWRITE and USE-CURRENT stay available.
                               :message (%stale-message rel expected actual))))))
     (multiple-value-bind (hash written-p)
         (%confined (tools rel)
-                   (fs:write-text-beneath (file-tools-root tools) rel text :expected-hash expected))
+          (fs:write-text-beneath (file-tools-root tools) rel text
+                                 :expected-hash expected :check check))
       (values hash written-p))))
 
 ;;; --- read ------------------------------------------------------------------
@@ -402,7 +466,7 @@ CONTENT-HASH-MISMATCH handler, so OVERWRITE and USE-CURRENT stay available.
          (limit (min (%arg args "limit" :integer :default cap) cap)))
     (multiple-value-bind (path rel) (resolve-tool-path tools arg :allow-root nil)
       (%require-file path rel "use ls to list it" "check the path with ls or glob")
-      (let* ((bytes (%read-beneath tools rel))
+      (let* ((bytes (%read-beneath tools rel :check (%reach-check tools)))
              (hash (fs:octets-hash bytes)))
         (when (%binary-p bytes)
           (%input-error "~a looks binary (NUL byte); read only shows text files" rel))
@@ -444,7 +508,7 @@ CONTENT-HASH-MISMATCH handler, so OVERWRITE and USE-CURRENT stay available.
       (%with-path-lock (path)
         (when (fs:directory-p path)
           (%input-error "~a is a directory; write needs a file path" rel))
-        (multiple-value-bind (hash written-p) (%cas-write tools rel content expected)
+        (multiple-value-bind (hash written-p) (%cas-write tools rel content expected :check (%reach-check tools))
           (if written-p
               (format nil "Wrote ~a (~d bytes)~%hash: ~a" rel (fs:utf8-length content) hash)
               ;; Only when a caller chose pathlib's USE-CURRENT.
@@ -501,31 +565,35 @@ CONTENT-HASH-MISMATCH handler, so OVERWRITE and USE-CURRENT stay available.
 (defun %edit-file (tools arg expected edits)
   "Apply EDITS, a list of (old new all index), to the file ARG names. One CAS
 write against the digest of the content read, under the path's write lock
-(I-serial); nothing is written on failure."
-  (multiple-value-bind (path rel) (resolve-tool-path tools arg :allow-root nil)
-    (multiple-value-bind (old-text text total new-hash)
-        (%with-path-lock (path)
-          (%require-file path rel "edit needs a file" "use write to create a new file")
-          (let* ((bytes (%read-beneath tools rel))
-                 (hash (fs:octets-hash bytes))
-                 (old-text (%decode-text bytes rel)))
-            (when (and expected (string/= expected hash))
-              (error 'stale-file-error
-                     :path rel :expected expected :actual hash
-                     :message (%stale-message rel expected hash)))
-            (let ((text old-text) (total 0))
-              (loop for (old new all index) in edits
-                    do (multiple-value-bind (next n) (%apply-edit text old new all rel index)
-                         (setf text next)
-                         (incf total n)))
-              (values old-text text total (%cas-write tools rel text hash)))))
-      ;; The diff outside the lock: the next writer need not wait for it.
-      (format nil "Edited ~a: ~d replacement~:p~%--- a/~a~%+++ b/~a~%~ahash: ~a"
-              rel total rel rel
-              (diff:render-diff (diff:compute-diff (diff:find-diff-engine :text)
-                                                   old-text text :context 3)
-                                :unified nil)
-              new-hash))))
+(I-serial); nothing is written on failure. In a run both the read and the write
+compare the file they reach with the permission check's resources
+(%REACH-CHECK): a link retargeted before the read or between the read and the
+write signals PATH-CHANGED-ERROR."
+  (let ((check (%reach-check tools)))
+    (multiple-value-bind (path rel) (resolve-tool-path tools arg :allow-root nil)
+      (multiple-value-bind (old-text text total new-hash)
+          (%with-path-lock (path)
+            (%require-file path rel "edit needs a file" "use write to create a new file")
+            (let* ((bytes (%read-beneath tools rel :check check))
+                   (hash (fs:octets-hash bytes))
+                   (old-text (%decode-text bytes rel)))
+              (when (and expected (string/= expected hash))
+                (error 'stale-file-error
+                       :path rel :expected expected :actual hash
+                       :message (%stale-message rel expected hash)))
+              (let ((text old-text) (total 0))
+                (loop for (old new all index) in edits
+                      do (multiple-value-bind (next n) (%apply-edit text old new all rel index)
+                           (setf text next)
+                           (incf total n)))
+                (values old-text text total (%cas-write tools rel text hash :check check)))))
+        ;; The diff outside the lock: the next writer need not wait for it.
+        (format nil "Edited ~a: ~d replacement~:p~%--- a/~a~%+++ b/~a~%~ahash: ~a"
+                rel total rel rel
+                (diff:render-diff (diff:compute-diff (diff:find-diff-engine :text)
+                                                     old-text text :context 3)
+                                  :unified nil)
+                new-hash)))))
 
 (defun %tool-edit (tools args)
   (let* ((arg (%arg args "file_path" :string :required t))
@@ -773,26 +841,35 @@ directory symlink."
 (defun %enabled-p (tools name)
   (and (stringp name) (member name (file-tools-names tools) :test #'string=) t))
 
+(defun %call-file-tool (tools name arguments checked)
+  "CALL-FILE-TOOL with *CHECKED-RESOURCES* bound to CHECKED, the permission
+resources of the run's decision for this call (NIL: no check ran). Called by
+AI-AGENT-PROTOCOL:INVOKE-TOOL-ASYNC (source.lisp) on the worker thread."
+  (let ((*checked-resources* checked))
+    (unless (%enabled-p tools name)
+      ;; An AGENT-CONDITION, not an ERROR; ERROR still makes it impossible to
+      ;; ignore.
+      (error 'agent:agent-unknown-tool
+             :name name
+             :message (format nil "~a is not enabled on this file-tools source (enabled: ~{~a~^, ~})"
+                              name (file-tools-names tools))))
+    (let ((fn (cdr (assoc name +file-tool-handlers+ :test #'string=))))
+      ;; Only UNSUPPORTED-OPERATION is translated; never add an ERROR or
+      ;; PATH-ERROR clause here (I-restart: CONTENT-HASH-MISMATCH is a
+      ;; PATH-ERROR, and its restarts must survive to the caller's handler).
+      (handler-case (funcall fn tools (%decode-arguments arguments))
+        (fs:unsupported-operation ()
+          (error 'agent:tool-unavailable
+                 :message (format nil "~a cannot run here: the filesystem is read-only" name)))))))
+
 (defun call-file-tool (tools name arguments)
   "Run tool NAME of TOOLS synchronously on ARGUMENTS (a JSON object string or
 a string-keyed hash table, as json-protocol decodes one). → the result
 string. Failures signal AI-AGENT-PROTOCOL:TOOL-FAILURE subtypes; a name that
-is not enabled signals AI-AGENT-PROTOCOL:AGENT-UNKNOWN-TOOL."
-  (unless (%enabled-p tools name)
-    ;; An AGENT-CONDITION, not an ERROR; ERROR still makes it impossible to
-    ;; ignore.
-    (error 'agent:agent-unknown-tool
-           :name name
-           :message (format nil "~a is not enabled on this file-tools source (enabled: ~{~a~^, ~})"
-                            name (file-tools-names tools))))
-  (let ((fn (cdr (assoc name +file-tool-handlers+ :test #'string=))))
-    ;; Only UNSUPPORTED-OPERATION is translated; never add an ERROR or
-    ;; PATH-ERROR clause here (I-restart: CONTENT-HASH-MISMATCH is a
-    ;; PATH-ERROR, and its restarts must survive to the caller's handler).
-    (handler-case (funcall fn tools (%decode-arguments arguments))
-      (fs:unsupported-operation ()
-        (error 'agent:tool-unavailable
-               :message (format nil "~a cannot run here: the filesystem is read-only" name))))))
+is not enabled signals AI-AGENT-PROTOCOL:AGENT-UNKNOWN-TOOL. No permission
+check ran for this call, so the file a call reaches is not compared with any
+resources (PATH-CHANGED-ERROR is signalled only in an agent run)."
+  (%call-file-tool tools name arguments nil))
 
 ;;; --- constructor -----------------------------------------------------------
 

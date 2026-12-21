@@ -37,6 +37,39 @@ match the current content. For write it is signalled inside the
 CL-STACK-PATHLIB:CONTENT-HASH-MISMATCH handler, so pathlib's OVERWRITE and
 USE-CURRENT restarts are available."))
 
+(defun %path-changed-text (checked reached)
+  "The text of a PATH-CHANGED-ERROR: names CHECKED and REACHED and tells the
+model to retry."
+  (format nil "~a changed after the permission check: the call now reaches ~a, which the rules did not see. Nothing was read or written; retry the call so the permission check sees the current target."
+          checked reached))
+
+(define-condition path-changed-error (agent:tool-input-error)
+  ((checked :initarg :checked :reader path-changed-error-checked :initform nil
+            :documentation "The root-relative path the permission check saw: the
+first \"path:\" resource of the decision (the argument's root-relative form).")
+   (reached :initarg :reached :reader path-changed-error-reached :initform nil
+            :documentation "The root-relative path the pathlib *-BENEATH call
+actually reached."))
+  (:report (lambda (c s)
+             (write-string (or (agent:tool-failure-message c)
+                               (%path-changed-text (path-changed-error-checked c)
+                                                   (path-changed-error-reached c)))
+                           s)))
+  (:documentation "read, write, edit or multi_edit in an agent run reached a file
+that is not one of the \"path:\" resources the run's permission decision saw
+(AI-AGENT-PROTOCOL:AGENT-INVOCATION-PERMISSION-RESOURCES): an in-root link was
+retargeted between the check and the operation (#29). Signalled before any byte
+is returned (reads) and from pathlib's :CHECK before anything is created or
+written (writes), so the tree is unchanged. The report names both paths and asks
+the model to retry, which runs the permission check again on the current
+target. Not signalled when no check ran (NIL resources) or when the resources
+hold \"*\"."))
+
+(defmethod agent:tool-failure-text ((condition path-changed-error) name)
+  "The tool result of a PATH-CHANGED-ERROR: the arguments were fine, so the text
+asks for a retry rather than a fix."
+  (format nil "Tool ~a was not run: ~a" name (princ-to-string condition)))
+
 ;;; --- shell tools (H2c) -------------------------------------------------------
 
 (define-condition shell-timeout (agent:tool-timeout)

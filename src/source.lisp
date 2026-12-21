@@ -118,16 +118,25 @@ string-keyed hash tables."
 (defmethod agent:invoke-tool-async ((source file-tools) name arguments
                                     &key context callback error-callback)
   "CALL-FILE-TOOL off the event loop; the result string goes to CALLBACK, a
-signalled condition to ERROR-CALLBACK."
+signalled condition to ERROR-CALLBACK. The permission resources of the run's
+decision for this call (AI-AGENT-PROTOCOL:AGENT-INVOCATION-PERMISSION-RESOURCES
+of CONTEXT's :INVOCATION, NIL when no check ran) are read here and bound on the
+worker, so read / write / edit / multi_edit refuse a file the check did not see
+with PATH-CHANGED-ERROR (#29)."
   (if (%enabled-p source name)
-      ;; The protocol's sync function-tool path: a worker thread, then the
-      ;; value or the ERROR delivered on the loop.
-      (agent:invoke-tool-async
-       (agent:make-function-tool
-        :name name
-        :handler (lambda (args) (call-file-tool source name args)))
-       name arguments
-       :context context :callback callback :error-callback error-callback)
+      (let* ((invocation (and (listp context) (getf context :invocation)))
+             (checked (and invocation
+                           (copy-list
+                            (agent:agent-invocation-permission-resources invocation)))))
+        ;; The protocol's sync function-tool path: a worker thread, then the
+        ;; value or the ERROR delivered on the loop. The binding is made in
+        ;; the handler, i.e. on the worker.
+        (agent:invoke-tool-async
+         (agent:make-function-tool
+          :name name
+          :handler (lambda (args) (%call-file-tool source name args checked)))
+         name arguments
+         :context context :callback callback :error-callback error-callback))
       ;; Default (source t) method: AGENT-UNKNOWN-TOOL on the loop.
       (call-next-method)))
 
@@ -148,7 +157,7 @@ non-empty string."
               ((and (stringp v) (plusp (length v))) v))))))
 
 (defun %relative-or-nil (source arg)
-  (handler-case (nth-value 1 (resolve-tool-path source arg))
+  (handler-case (nth-value 1 (%resolve-path source arg))
     (agent:tool-failure () nil)
     (fs:path-error () nil)))
 
@@ -165,7 +174,7 @@ resolve gives (\"path:<argument>\")."
     (if (null arg)
         (list "*")
         (multiple-value-bind (path rel)
-            (handler-case (resolve-tool-path source arg)
+            (handler-case (%resolve-path source arg)
               (agent:tool-failure () nil)
               (fs:path-error () nil))
           (if (null rel)
