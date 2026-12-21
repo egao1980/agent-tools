@@ -39,6 +39,9 @@
    #:stale-file-error-path
    #:stale-file-error-expected
    #:stale-file-error-actual
+   #:path-changed-error
+   #:path-changed-error-checked
+   #:path-changed-error-reached
    ;; shell tools (H2c)
    #:shell-tools
    #:shell-tools-p

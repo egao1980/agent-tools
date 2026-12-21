@@ -1,10 +1,10 @@
 (defsystem "agent-tools"
-  :version "0.6.0"
+  :version "0.7.0"
   :description "Coding agent tools as ai-agent-protocol tool sources: files (read, write, edit, multi_edit, glob, grep, ls) over any cl-stack-pathlib filesystem, shell (bash, background jobs, command scanner for permissions), and supervisor units (list, search, read, tail, control their logs); shell commands optionally confined through a compute-protocol backend"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "ai-agent-protocol" "0.10.0")
-               (:version "cl-stack-pathlib" "0.16.0")
+  :depends-on ((:version "ai-agent-protocol" "0.24.0")
+               (:version "cl-stack-pathlib" "0.18.0")
                ;; 0.4.2: RFC 3339 parse / print (strict fields, :fraction-digits)
                (:version "datetime-protocol" "0.6.0")
                (:version "diff-protocol" "0.2.0")
@@ -73,6 +73,7 @@
                (:file "ls-test")
                (:file "permissions-test")
                (:file "agent-run-test")
+               (:file "permission-relink-test")
                (:file "shell-support")
                (:file "shell-construct-test")
                (:file "shell-scan-test")
