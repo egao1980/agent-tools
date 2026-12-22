@@ -37,7 +37,7 @@
     ((string= name "write")
      "Create or replace a file with content, written verbatim and atomically; missing parent directories are created. Output: \"Wrote <path> (<n> bytes)\" then \"hash: <digest>\". Pass expected_hash to refuse the write when the file changed since you read it.")
     ((string= name "edit")
-     "Replace old_string with new_string in a file. old_string must match exactly (including whitespace and line endings) and exactly once, unless replace_all is true. Output: the replacement count, a unified diff, then \"hash: <digest>\".")
+     "Replace old_string with new_string in a file. Match old_string exactly once unless replace_all is true. LF and CRLF follow the file in uniform files. Mixed files use exact line endings for both strings. Output: the replacement count, a unified diff, then \"hash: <digest>\".")
     ((string= name "multi_edit")
      "Apply several edits to one file in order, each to the result of the previous one, with edit's rules; all or nothing. Output: the total replacement count, one unified diff, then \"hash: <digest>\".")
     ((string= name "glob")

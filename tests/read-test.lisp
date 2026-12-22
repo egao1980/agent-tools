@@ -84,11 +84,36 @@ b")
         (ok (equal (read-notice 1 3) (car (last body))))
         (ok (equal (numbered 1 (format nil "~20,,,'xa" "1")) (first body)))))))
 
+(defclass growing-filesystem (p:memory-filesystem) ())
+
+(defmethod p:fs-open-beneath :before ((fs growing-filesystem) root relative)
+  ;; Grow the file after any stat, before opening the actual read stream.
+  (declare (ignore root relative))
+  (p:write-text (p:path "/home/grow" :filesystem fs) "abcde"))
+
+(deftest size-limit-at-open
+  (let* ((fs (change-class (p:make-memory-filesystem) 'growing-filesystem))
+         (root (p:path "/home/" :filesystem fs))
+         (tools (make-file-tools :root root :max-file-size 4 :ignore nil))
+         (path (p:join root "grow")))
+    (dolist (call (list '("read" "file_path" "grow")
+                        '("edit" "file_path" "grow" "old_string" "a" "new_string" "x")
+                        (list "multi_edit" "file_path" "grow" "edits"
+                              (vector (args "old_string" "a" "new_string" "x")))))
+      (p:write-text path "abcd")
+      (ok (typep (failure (apply #'tool tools call)) 'a:tool-input-error))
+      (ok (equal "abcde" (p:read-text path))))
+    (dolist (where '(nil ("path" "grow")))
+      (p:write-text path "abcd")
+      (let ((out (apply #'tool tools "grep" "pattern" "abc" where)))
+        (ok (has "skipped" out))
+        (ok (not (has "grow:1:" out)))))))
+
 (deftest-backends read-max-file-size
   (with-tools (tools root kind :max-file-size 8)
-      '(("small.txt" "1234") ("big.txt" "123456789"))
+      '(("small.txt" "12345678") ("big.txt" "123456789"))
     (ok (eql 8 (file-tools-max-file-size tools)))
-    (ok (has "1234" (tool tools "read" "file_path" "small.txt")))
+    (ok (has "12345678" (tool tools "read" "file_path" "small.txt")))
     (let ((c (failure (tool tools "read" "file_path" "big.txt"))))
       (ok (typep c 'a:tool-input-error))
       (ok (has "big.txt" (message c)))

@@ -25,6 +25,14 @@
                    out)
             "one diff from the original to the final text")))))
 
+(deftest-backends multi-edit-mixed-line-endings
+  (let ((lf (nl "A" "B")) (dos (crlf "A" "B")))
+    (with-tools (tools root kind) (list (list "mix" (concatenate 'string lf dos)))
+      (tool tools "multi_edit" "file_path" "mix"
+            "edits" (edits (list lf (nl "first")) (list dos (crlf "second"))))
+      (ok (equal (concatenate 'string (nl "first") (crlf "second"))
+                 (text-at root "mix"))))))
+
 (deftest-backends multi-edit-replace-all-per-edit
   (with-tools (tools root kind) '(("f.txt" "a a a
 b

@@ -260,25 +260,39 @@ UNSUPPORTED-OPERATION (a read-only backend) are left to their handlers."
   (format nil "~a is too large (~d bytes; max-file-size ~d)"
           rel size (file-tools-max-file-size tools)))
 
-(defun %read-beneath (tools rel &key check)
-  "Octets of the regular file REL, read beneath the root. CHECK: NIL or a
-function of pathlib's root-relative resolved string (the file the read actually
-reached, see %REACH-CHECK), called before the octets are returned; it refuses
-the call by signalling."
-  (multiple-value-bind (bytes resolved)
-      (%confined (tools rel)
-        (let* ((root (file-tools-root tools))
-               (stat (fs:stat-beneath root rel))
-               (size (fs:file-stat-size stat)))
-          (when (> size (file-tools-max-file-size tools))
-            (%input-error "~a" (%file-too-large-message tools rel size)))
-          (fs:read-bytes-beneath root rel)))
-    (when check (funcall check resolved))
-    bytes))
+(defun %bounded-file (tools rel &key check)
+  "Return bytes or (values NIL size) for oversize files. Stat is a fast
+rejection only. Read at most one byte beyond the limit from the actual stream."
+  (let* ((root (file-tools-root tools))
+         (limit (file-tools-max-file-size tools))
+         (size (fs:file-stat-size (fs:stat-beneath root rel))))
+    (when (> size limit)
+      (return-from %bounded-file (values nil size)))
+    (multiple-value-bind (stream resolved) (fs:open-beneath root rel)
+      (unwind-protect
+           (progn
+             (when check (funcall check resolved))
+             (loop with bytes = (make-array (min 65536 (1+ size))
+                                            :element-type '(unsigned-byte 8))
+                   with start = 0
+                   for end = (read-sequence bytes stream :start start)
+                   do (cond ((> end limit) (return (values nil end)))
+                            ((< end (length bytes)) (return (subseq bytes 0 end)))
+                            (t (setf start end
+                                     bytes (adjust-array bytes (min (1+ limit) (* 2 end))))))))
+        (close stream)))))
+
+(defun %read-beneath (tools rel &key check skip-large)
+  "Read a confined file, or return NIL and its size for grep when over the cap."
+  (multiple-value-bind (bytes size)
+      (%confined (tools rel) (%bounded-file tools rel :check check))
+    (when (and size (not skip-large))
+      (%input-error "~a" (%file-too-large-message tools rel size)))
+    (values bytes size)))
 
 (defun %read-beneath-or-nil (tools rel)
-  "Octets of REL beneath the root, or NIL when it cannot be read there."
-  (handler-case (values (fs:read-bytes-beneath (file-tools-root tools) rel))
+  "Skip paths which disappeared during a directory search."
+  (handler-case (%bounded-file tools rel)
     (fs:path-error () nil)))
 
 (defun %on-disk-case (tools segments)
@@ -581,12 +595,23 @@ a signal from it leaves the tree unchanged), see %REACH-CHECK.
                   (incf i))
                  (t (write-char c out) (incf i)))))))
 
+(defun %line-ending-style (text)
+  "Return :LF, :CRLF, or :MIXED when exact matching is required."
+  (loop with style = nil
+        for pos = (position #\Linefeed text) then (position #\Linefeed text :start (1+ pos))
+        while pos
+        do (let ((here (if (and (plusp pos) (char= #\Return (char text (1- pos))))
+                           :crlf :lf)))
+             (when (and style (not (eq here style))) (return :mixed))
+             (setf style here))
+        finally (return (or style :lf))))
+
 (defun %apply-edit (text old new all rel index)
   "→ (values new-text replacements). Signals EDIT-MATCH-ERROR. OLD and NEW
-line endings follow TEXT: LF in OLD matches CRLF when TEXT uses CRLF."
-  (let* ((crlf-p (not (null (search (format nil "~C~C" #\Return #\Linefeed) text))))
-         (old (%normalize-line-endings old crlf-p))
-         (new (%normalize-line-endings new crlf-p))
+line endings follow uniform files. Mixed files use literal strings."
+  (let* ((style (%line-ending-style text))
+         (old (if (eq style :mixed) old (%normalize-line-endings old (eq style :crlf))))
+         (new (if (eq style :mixed) new (%normalize-line-endings new (eq style :crlf))))
          (n (%count-matches old text))
          (pre (%edit-prefix index)))
     (cond ((zerop n)
@@ -796,6 +821,34 @@ directory symlink."
 
 ;;; --- grep ------------------------------------------------------------------
 
+(defun %grep-output (tools pattern matches limit skipped)
+  "Keep whole lines, including diagnostics, within the tool output budget."
+  (let ((budget (file-tools-max-output tools))
+        (used 0)
+        (lines nil))
+    (labels ((emit (line)
+               (let ((cost (+ (length line) (if lines 1 0))))
+                 (when (> (+ used cost) budget)
+                   (let ((marker "[truncated]"))
+                     (loop while (and lines (> (+ used 1 (length marker)) budget))
+                           do (decf used (length (pop lines)))
+                              (when lines (decf used)))
+                     (push (subseq marker 0 (min budget (length marker))) lines)
+                     (return-from %grep-output (%join-lines (nreverse lines)))))
+                 (incf used cost)
+                 (push line lines))))
+      (if matches
+          (loop for line in matches for i from 1
+                if (> i limit)
+                  do (emit (format nil "[truncated at ~d ~a; narrow the pattern or path]"
+                                   limit (if (= limit 1) "match" "matches")))
+                else do (emit line))
+          (emit (format nil "No matches for ~a" pattern)))
+      (dolist (entry skipped)
+        (emit (format nil "[skipped: ~a]"
+                      (%file-too-large-message tools (car entry) (cdr entry)))))
+      (%join-lines (nreverse lines)))))
+
 (defun %tool-grep (tools args)
   (let* ((pattern (%arg args "pattern" :string :required t))
          (regex (%arg args "regex" :boolean))
@@ -821,54 +874,21 @@ directory symlink."
           (loop for (r . p) in files
                 when (or (null inc)
                          (fs:ignore-path-p inc (if dir-p (%below r rel) (%entry-name p))))
-                  do (let* ((stat (handler-case
-                                      (fs:stat-beneath (file-tools-root tools) r)
-                                    (fs:path-error () nil)))
-                            (size (and stat (fs:file-stat-size stat))))
-                       (if (and size (> size (file-tools-max-file-size tools)))
-                           (push (cons r size) skipped)
-                           (let* ((bytes (progn
-                                           (%access-hook tools r)
-                                           ;; Below a directory a file that changed under the walk is
-                                           ;; skipped; a file named by the path argument is reported.
-                                           (if dir-p
-                                               (%read-beneath-or-nil tools r)
-                                               (%read-beneath tools r))))
-                                  (text (and bytes (not (%binary-p bytes)) (%utf8-decode bytes))))
-                             (when text
-                               (loop for line across (%split-lines text)
-                                     for i from 1
-                                     when (search pattern line :test test)
-                                       do (push (format nil "~a:~d:~a" r i line) matches)
-                                          (when (> (incf count) limit)
-                                            (return-from search)))))))))
-        (setf matches (nreverse matches))
-        (let ((skipped-notes
-                (mapcar (lambda (entry)
-                          (format nil "[skipped: ~a]"
-                                  (%file-too-large-message tools (car entry) (cdr entry))))
-                        (nreverse skipped))))
-          (if (null matches)
-              (format nil "No matches for ~a~@[~%~{~a~^~%~}~]" pattern skipped-notes)
-              (let ((budget (file-tools-max-output tools))
-                    (used 0)
-                    (out '())
-                    (over nil))
-                (loop for l in matches
-                      for k from 1 to limit
-                      do (if (<= (+ used (length l) 1) budget)
-                             (progn (push l out) (incf used (1+ (length l))))
-                             (progn (setf over t) (loop-finish))))
-                (cond (over
-                       (push (format nil "[truncated: output over ~d characters; narrow the pattern or path]"
-                                     budget)
-                             out))
-                      ((> count limit)
-                       (push (format nil "[truncated at ~d ~a; narrow the pattern or path]"
-                                     limit (if (= limit 1) "match" "matches"))
-                             out)))
-                (dolist (note skipped-notes) (push note out))
-                (%join-lines (nreverse out)))))))))
+                  do (%access-hook tools r)
+                     (multiple-value-bind (bytes large)
+                         (if dir-p
+                             (%read-beneath-or-nil tools r)
+                             (%read-beneath tools r :skip-large t))
+                       (when large (push (cons r large) skipped))
+                       (let ((text (and bytes (not (%binary-p bytes)) (%utf8-decode bytes))))
+                         (when text
+                           (loop for line across (%split-lines text)
+                                 for i from 1
+                                 when (search pattern line :test test)
+                                   do (push (format nil "~a:~d:~a" r i line) matches)
+                                      (when (> (incf count) limit)
+                                        (return-from search))))))))
+        (%grep-output tools pattern (nreverse matches) limit (nreverse skipped))))))
 
 ;;; --- ls --------------------------------------------------------------------
 

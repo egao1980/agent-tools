@@ -59,12 +59,10 @@
                (last-line (tool tools "grep" "pattern" "foo" "max_results" 50)))
         "max_results is capped at the tools' max-results"))
   (with-tools (tools root kind :max-output 40) *grep-tree*
-    (let* ((out (tool tools "grep" "pattern" "foo"))
-           (body (butlast (lines out))))
-      (ok (has "[truncated: output over 40 characters; narrow the pattern or path]"
-               (last-line out)))
-      (ok (<= (reduce #'+ body :key (lambda (l) (1+ (length l)))) 40)
-          "whole lines up to max-output, then the notice"))))
+    (let ((out (tool tools "grep" "pattern" "foo")))
+      (ok (equal "[truncated]" (last-line out)))
+      (ok (has "a.lisp:1:" out))
+      (ok (<= (length out) 40) "whole lines and the notice fit max-output"))))
 
 (deftest-backends grep-skips-large-files
   (with-tools (tools root kind :max-file-size 20)
@@ -85,6 +83,19 @@
       (ok (has "No matches" out))
       (ok (has "skipped" out))
       (ok (has "big.txt" out)))))
+
+(deftest-backends grep-budgets-skips
+  (let ((tree (cons '("small" "yes")
+                    (loop for i below 20 collect (list (format nil "doc-~D" i) "abcde")))))
+    (dolist (limit '(1 128))
+      (with-tools (tools root kind :max-output limit :max-file-size 4 :ignore nil) tree
+        (dolist (pattern '("yes" "no"))
+          (let ((out (tool tools "grep" "pattern" pattern)))
+            (ok (<= (length out) limit))
+            (when (= limit 128)
+              (ok (has (if (equal pattern "yes") "small:1:yes" "No matches") out))
+              (ok (has "skipped" out))
+              (ok (has "truncated" out)))))))))
 
 (deftest-backends grep-no-match-and-errors
   (with-tools (tools root kind) *grep-tree*
