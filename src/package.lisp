@@ -25,6 +25,7 @@
    #:file-tools-max-read-lines
    #:file-tools-max-output
    #:file-tools-max-results
+   #:file-tools-max-file-size
    #:+file-tool-names+
    #:call-file-tool
    #:resolve-tool-path

@@ -45,6 +45,9 @@ read hash footer is not counted).")
    (max-results :initarg :max-results :reader file-tools-max-results
                 :initform 100
                 :documentation "Default and cap for glob and grep results.")
+   (max-file-size :initarg :max-file-size :reader file-tools-max-file-size
+                  :initform 10485760
+                  :documentation "Largest file size in octets that read, edit and grep load.")
    (tools :initarg :tools :initform nil
           :documentation "Internal: the LLM-TOOL descriptors, by name. Unused:
 LIST-AGENT-TOOLS builds fresh descriptors on every call."))
@@ -252,13 +255,24 @@ UNSUPPORTED-OPERATION (a read-only backend) are left to their handlers."
 (defmacro %confined ((tools designator) &body body)
   `(%confine ,tools ,designator (lambda () ,@body)))
 
+(defun %file-too-large-message (tools rel size)
+  "Message for REL when its SIZE exceeds TOOLS' :MAX-FILE-SIZE."
+  (format nil "~a is too large (~d bytes; max-file-size ~d)"
+          rel size (file-tools-max-file-size tools)))
+
 (defun %read-beneath (tools rel &key check)
   "Octets of the regular file REL, read beneath the root. CHECK: NIL or a
 function of pathlib's root-relative resolved string (the file the read actually
 reached, see %REACH-CHECK), called before the octets are returned; it refuses
 the call by signalling."
   (multiple-value-bind (bytes resolved)
-      (%confined (tools rel) (fs:read-bytes-beneath (file-tools-root tools) rel))
+      (%confined (tools rel)
+        (let* ((root (file-tools-root tools))
+               (stat (fs:stat-beneath root rel))
+               (size (fs:file-stat-size stat)))
+          (when (> size (file-tools-max-file-size tools))
+            (%input-error "~a" (%file-too-large-message tools rel size)))
+          (fs:read-bytes-beneath root rel)))
     (when check (funcall check resolved))
     bytes))
 
@@ -776,47 +790,60 @@ directory symlink."
                         (list (cons rel path))))
              (test (if ci #'char-equal #'char=))
              (matches '())
+             (skipped '())
              (count 0))
         (block search
           (loop for (r . p) in files
                 when (or (null inc)
                          (fs:ignore-path-p inc (if dir-p (%below r rel) (%entry-name p))))
-                  do (let* ((bytes (progn
-                                     (%access-hook tools r)
-                                     ;; Below a directory a file that changed under the walk is
-                                     ;; skipped; a file named by the path argument is reported.
-                                     (if dir-p
-                                         (%read-beneath-or-nil tools r)
-                                         (%read-beneath tools r))))
-                            (text (and bytes (not (%binary-p bytes)) (%utf8-decode bytes))))
-                       (when text
-                         (loop for line across (%split-lines text)
-                               for i from 1
-                               when (search pattern line :test test)
-                                 do (push (format nil "~a:~d:~a" r i line) matches)
-                                    (when (> (incf count) limit)
-                                      (return-from search)))))))
+                  do (let* ((stat (handler-case
+                                      (fs:stat-beneath (file-tools-root tools) r)
+                                    (fs:path-error () nil)))
+                            (size (and stat (fs:file-stat-size stat))))
+                       (if (and size (> size (file-tools-max-file-size tools)))
+                           (push (cons r size) skipped)
+                           (let* ((bytes (progn
+                                           (%access-hook tools r)
+                                           ;; Below a directory a file that changed under the walk is
+                                           ;; skipped; a file named by the path argument is reported.
+                                           (if dir-p
+                                               (%read-beneath-or-nil tools r)
+                                               (%read-beneath tools r))))
+                                  (text (and bytes (not (%binary-p bytes)) (%utf8-decode bytes))))
+                             (when text
+                               (loop for line across (%split-lines text)
+                                     for i from 1
+                                     when (search pattern line :test test)
+                                       do (push (format nil "~a:~d:~a" r i line) matches)
+                                          (when (> (incf count) limit)
+                                            (return-from search)))))))))
         (setf matches (nreverse matches))
-        (if (null matches)
-            (format nil "No matches for ~a" pattern)
-            (let ((budget (file-tools-max-output tools))
-                  (used 0)
-                  (out '())
-                  (over nil))
-              (loop for l in matches
-                    for k from 1 to limit
-                    do (if (<= (+ used (length l) 1) budget)
-                           (progn (push l out) (incf used (1+ (length l))))
-                           (progn (setf over t) (loop-finish))))
-              (cond (over
-                     (push (format nil "[truncated: output over ~d characters; narrow the pattern or path]"
-                                   budget)
-                           out))
-                    ((> count limit)
-                     (push (format nil "[truncated at ~d ~a; narrow the pattern or path]"
-                                   limit (if (= limit 1) "match" "matches"))
-                           out)))
-              (%join-lines (nreverse out))))))))
+        (let ((skipped-notes
+                (mapcar (lambda (entry)
+                          (format nil "[skipped: ~a]"
+                                  (%file-too-large-message tools (car entry) (cdr entry))))
+                        (nreverse skipped))))
+          (if (null matches)
+              (format nil "No matches for ~a~@[~%~{~a~^~%~}~]" pattern skipped-notes)
+              (let ((budget (file-tools-max-output tools))
+                    (used 0)
+                    (out '())
+                    (over nil))
+                (loop for l in matches
+                      for k from 1 to limit
+                      do (if (<= (+ used (length l) 1) budget)
+                             (progn (push l out) (incf used (1+ (length l))))
+                             (progn (setf over t) (loop-finish))))
+                (cond (over
+                       (push (format nil "[truncated: output over ~d characters; narrow the pattern or path]"
+                                     budget)
+                             out))
+                      ((> count limit)
+                       (push (format nil "[truncated at ~d ~a; narrow the pattern or path]"
+                                     limit (if (= limit 1) "match" "matches"))
+                             out)))
+                (dolist (note skipped-notes) (push note out))
+                (%join-lines (nreverse out)))))))))
 
 ;;; --- ls --------------------------------------------------------------------
 
@@ -875,17 +902,20 @@ resources (PATH-CHANGED-ERROR is signalled only in an agent run)."
 
 (defun make-file-tools (&key root filesystem (ignore :auto)
                           (max-read-lines 2000) (max-output 50000)
-                          (max-results 100) (tools +file-tool-names+))
+                          (max-results 100) (max-file-size 10485760)
+                          (tools +file-tool-names+))
   "→ a FILE-TOOLS source rooted at ROOT (a string, pathname or
 CL-STACK-PATHLIB:PATH naming an existing directory). FILESYSTEM defaults to
 ROOT's when ROOT is a PATH, else CL-STACK-PATHLIB:*FILESYSTEM*. TOOLS selects
 the exposed tool names. A missing ROOT signals CL-STACK-PATHLIB:PATH-NOT-FOUND;
 a ROOT that is not a directory signals CL-STACK-PATHLIB:PATH-ERROR; an unknown
-tool name signals an ERROR."
+tool name signals an ERROR. MAX-FILE-SIZE (default 10 MiB) is the largest
+file in octets read or edited; grep skips larger files with a note."
   (check-type ignore (or (eql :auto) null fs:ignore-matcher))
   (check-type max-read-lines (integer 1))
   (check-type max-output (integer 1))
   (check-type max-results (integer 1))
+  (check-type max-file-size (integer 1))
   (check-type tools list)
   (let ((unknown (remove-if (lambda (n) (member n +file-tool-names+ :test #'equal)) tools)))
     (when unknown
@@ -910,4 +940,5 @@ tool name signals an ERROR."
                                          +file-tool-names+)
                    :max-read-lines max-read-lines
                    :max-output max-output
-                   :max-results max-results)))
+                   :max-results max-results
+                   :max-file-size max-file-size)))

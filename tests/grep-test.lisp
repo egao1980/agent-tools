@@ -66,6 +66,26 @@
       (ok (<= (reduce #'+ body :key (lambda (l) (1+ (length l)))) 40)
           "whole lines up to max-output, then the notice"))))
 
+(deftest-backends grep-skips-large-files
+  (with-tools (tools root kind :max-file-size 20)
+      (list (list "small.txt" (nl "needle"))
+            (list "big.txt" (nl "needle needle needle")))
+    (let ((out (tool tools "grep" "pattern" "needle")))
+      (ok (has "small.txt:1:needle" out))
+      (ok (not (has "big.txt:1:" out)))
+      (ok (has "skipped" out))
+      (ok (has "big.txt" out))
+      (ok (has "too large" out)))
+    (let ((out (tool tools "grep" "pattern" "needle" "path" "big.txt")))
+      (ok (not (has "big.txt:1:" out)))
+      (ok (has "skipped" out))
+      (ok (has "big.txt" out))
+      (ok (has "too large" out)))
+    (let ((out (tool tools "grep" "pattern" "missing")))
+      (ok (has "No matches" out))
+      (ok (has "skipped" out))
+      (ok (has "big.txt" out)))))
+
 (deftest-backends grep-no-match-and-errors
   (with-tools (tools root kind) *grep-tree*
     (ok (equal "No matches for nothing-here" (tool tools "grep" "pattern" "nothing-here")))

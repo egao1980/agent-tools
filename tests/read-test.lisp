@@ -84,6 +84,17 @@ b")
         (ok (equal (read-notice 1 3) (car (last body))))
         (ok (equal (numbered 1 (format nil "~20,,,'xa" "1")) (first body)))))))
 
+(deftest-backends read-max-file-size
+  (with-tools (tools root kind :max-file-size 8)
+      '(("small.txt" "1234") ("big.txt" "123456789"))
+    (ok (eql 8 (file-tools-max-file-size tools)))
+    (ok (has "1234" (tool tools "read" "file_path" "small.txt")))
+    (let ((c (failure (tool tools "read" "file_path" "big.txt"))))
+      (ok (typep c 'a:tool-input-error))
+      (ok (has "big.txt" (message c)))
+      (ok (has "too large" (message c)))
+      (ok (has "max-file-size" (message c))))))
+
 (deftest-backends read-argument-errors
   (with-tools (tools root kind) '(("f.txt" "a
 b
