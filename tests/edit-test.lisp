@@ -101,6 +101,18 @@
           "a two-line LF old_string matches CRLF and writes CRLF")
       (ok (equal (p:octets-hash (octets (crlf "ALPHA" "BETA" "gamma"))) (result-hash out))))))
 
+(deftest-backends edit-mixed-line-endings
+  (let* ((lf (nl "A" "B"))
+         (dos (crlf "A" "B"))
+         (mixed (concatenate 'string lf dos)))
+    (with-tools (tools root kind) (list (list "one" mixed)
+                                        (list "many" (concatenate 'string mixed lf)))
+      (tool tools "edit" "file_path" "one" "old_string" lf "new_string" (nl "first"))
+      (ok (equal (concatenate 'string (nl "first") dos) (text-at root "one")))
+      (ok (failure (tool tools "edit" "file_path" "many" "old_string" lf "new_string" "x")))
+      (tool tools "edit" "file_path" "many" "old_string" lf "new_string" "x" "replace_all" t)
+      (ok (equal (concatenate 'string "x" dos "x") (text-at root "many"))))))
+
 (deftest-backends edit-max-file-size
   (with-tools (tools root kind :max-file-size 4)
       '(("small.txt" "abc") ("big.txt" "abcde"))
