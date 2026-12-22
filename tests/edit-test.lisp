@@ -104,6 +104,18 @@
                  'edit-match-error)
           "LF in old_string does not match CR LF: matching is exact"))))
 
+(deftest-backends edit-max-file-size
+  (with-tools (tools root kind :max-file-size 4)
+      '(("small.txt" "abc") ("big.txt" "abcde"))
+    (let ((c (failure (tool tools "edit" "file_path" "big.txt"
+                            "old_string" "a" "new_string" "b"))))
+      (ok (typep c 'a:tool-input-error))
+      (ok (has "too large" (message c)))
+      (ok (equal "abcde" (text-at root "big.txt"))))
+    (ok (has "Edited" (tool tools "edit" "file_path" "small.txt"
+                            "old_string" "a" "new_string" "b")))
+    (ok (equal "bbc" (text-at root "small.txt")))))
+
 (deftest-backends edit-argument-errors
   (with-tools (tools root kind) '(("f.txt" "abc
 ") "dir/")
