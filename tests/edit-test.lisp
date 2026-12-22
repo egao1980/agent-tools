@@ -89,20 +89,17 @@
           "new_string" "")
     (ok (equal (nl "(defun g ()" "  2)") (text-at root "f.lisp")) "empty new_string deletes")))
 
-(deftest-backends edit-crlf-is-exact
+(deftest-backends edit-crlf-preserves-crlf
   (with-root (root kind)
     (p:write-bytes (p:join root "crlf.txt") (fixture-octets "crlf.txt"))
     (let* ((tools (make-file-tools :root root))
-           (out (tool tools "edit" "file_path" "crlf.txt" "old_string" "beta"
-                      "new_string" "BETA")))
-      (ok (equalp (octets (crlf "alpha" "BETA" "gamma"))
+           (out (tool tools "edit" "file_path" "crlf.txt"
+                      "old_string" (nl "alpha" "beta")
+                      "new_string" (nl "ALPHA" "BETA"))))
+      (ok (equalp (octets (crlf "ALPHA" "BETA" "gamma"))
                   (p:read-bytes (p:join root "crlf.txt")))
-          "other line endings untouched")
-      (ok (equal (p:octets-hash (octets (crlf "alpha" "BETA" "gamma"))) (result-hash out)))
-      (ok (typep (failure (tool tools "edit" "file_path" "crlf.txt"
-                                "old_string" (nl "alpha" "BETA") "new_string" "x"))
-                 'edit-match-error)
-          "LF in old_string does not match CR LF: matching is exact"))))
+          "a two-line LF old_string matches CRLF and writes CRLF")
+      (ok (equal (p:octets-hash (octets (crlf "ALPHA" "BETA" "gamma"))) (result-hash out))))))
 
 (deftest-backends edit-max-file-size
   (with-tools (tools root kind :max-file-size 4)

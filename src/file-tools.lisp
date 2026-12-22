@@ -560,10 +560,35 @@ a signal from it leaves the tree unchanged), see %REACH-CHECK.
     (%input-error "~aold_string and new_string are identical; nothing to change"
                   (%edit-prefix index))))
 
+(defun %normalize-line-endings (string crlf-p)
+  "STRING with LF / CRLF line endings written as CRLF when CRLF-P, else LF."
+  (with-output-to-string (out)
+    (let ((n (length string))
+          (i 0))
+      (loop while (< i n)
+            for c = (char string i)
+            do (cond
+                 ((char= c #\Return)
+                  (if (and (< (1+ i) n) (char= (char string (1+ i)) #\Linefeed))
+                      (progn
+                        (when crlf-p (write-char #\Return out))
+                        (write-char #\Linefeed out)
+                        (incf i 2))
+                      (progn (write-char c out) (incf i))))
+                 ((char= c #\Linefeed)
+                  (when crlf-p (write-char #\Return out))
+                  (write-char c out)
+                  (incf i))
+                 (t (write-char c out) (incf i)))))))
+
 (defun %apply-edit (text old new all rel index)
-  "→ (values new-text replacements). Signals EDIT-MATCH-ERROR."
-  (let ((n (%count-matches old text))
-        (pre (%edit-prefix index)))
+  "→ (values new-text replacements). Signals EDIT-MATCH-ERROR. OLD and NEW
+line endings follow TEXT: LF in OLD matches CRLF when TEXT uses CRLF."
+  (let* ((crlf-p (not (null (search (format nil "~C~C" #\Return #\Linefeed) text))))
+         (old (%normalize-line-endings old crlf-p))
+         (new (%normalize-line-endings new crlf-p))
+         (n (%count-matches old text))
+         (pre (%edit-prefix index)))
     (cond ((zerop n)
            (error 'edit-match-error
                   :path rel :count 0 :index index
