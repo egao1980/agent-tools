@@ -1,5 +1,5 @@
 (defsystem "agent-tools"
-  :version "0.7.3"
+  :version "0.7.4"
   :description "Coding agent tools as ai-agent-protocol tool sources: files (read, write, edit, multi_edit, glob, grep, ls) over any cl-stack-pathlib filesystem, shell (bash, background jobs, command scanner for permissions), and supervisor units (list, search, read, tail, control their logs); shell commands optionally confined through a compute-protocol backend"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -8,8 +8,7 @@
                ;; 0.4.2: RFC 3339 parse / print (strict fields, :fraction-digits)
                (:version "datetime-protocol" "0.6.0")
                (:version "diff-protocol" "0.2.0")
-               "json-protocol"
-               "json-backend-jzon"
+               (:version "json-protocol" "0.22.0")
                (:version "process-protocol" "0.4.0")
                (:version "process-backend-uiop" "0.3.4")
                (:version "pty-protocol" "0.1.0")
