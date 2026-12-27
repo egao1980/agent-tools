@@ -87,17 +87,28 @@ STDERR-P), then returning; wait for it and its log unless WAIT is NIL."
 
 (defun lisp-argv (&rest forms)
   "argv running this SBCL with no init files, evaluating FORMS (strings)."
-  (append (list (uiop:native-namestring sb-ext:*runtime-pathname*)
-                "--core" (uiop:native-namestring sb-ext:*core-pathname*)
-                "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
-          (loop for f in forms append (list "--eval" f))))
+  #+sbcl (append (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+                       "--core" (uiop:native-namestring sb-ext:*core-pathname*)
+                       "--noinform" "--no-sysinit" "--no-userinit" "--non-interactive")
+                 (loop for f in forms append (list "--eval" f)))
+  #-sbcl (error "These tests cannot start a child ~A for ~S" (lisp-implementation-type) forms))
 
-(defun sleeper-argv (seconds) (lisp-argv (format nil "(sleep ~d)" seconds)))
+;; Plain commands where the system has them, so that these tests run on any
+;; Lisp (#31); a child SBCL on Windows.
+(defun sleeper-argv (seconds)
+  (if (uiop:os-windows-p)
+      (lisp-argv (format nil "(sleep ~d)" seconds))
+      (list "sleep" (princ-to-string seconds))))
 
-(defun exit-argv (code) (lisp-argv (format nil "(sb-ext:exit :code ~d :abort t)" code)))
+(defun exit-argv (code)
+  (if (uiop:os-windows-p)
+      (lisp-argv (format nil "(sb-ext:exit :code ~d :abort t)" code))
+      (list "sh" "-c" (format nil "exit ~d" code))))
 
 (defun echo-argv ()
-  (lisp-argv "(loop for l = (read-line *standard-input* nil) while l do (write-line l) (finish-output))"))
+  (if (uiop:os-windows-p)
+      (lisp-argv "(loop for l = (read-line *standard-input* nil) while l do (write-line l) (finish-output))")
+      (list "cat")))
 
 ;;; Expected values, computed independently of the tools.
 
