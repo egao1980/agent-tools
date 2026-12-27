@@ -93,6 +93,14 @@ temp state directory) and KEYS; UNITS: a UNIT-TOOLS over SUP."
       (ok (eq :exited (shell-job-status job)))
       (ok (eql 0 (shell-job-exit-code job))))))
 
+(deftest supervised-job-list-keeps-the-last-finished-jobs
+  (with-supervised-shell (tools sup root :max-finished-jobs 2)
+    (finish-jobs tools 2)
+    (job-output tools "shell-job-2")
+    (finish-jobs tools 1)
+    (ok (equal '("shell-job-1" "shell-job-3") (job-ids tools)))
+    (ok (sup:find-unit sup "shell-job-2") "the unit and its log stay with the supervisor")))
+
 (deftest supervised-job-kill-and-errors
   (with-supervised-shell (tools sup root)
     (bash tools (sleep-command 60) "run_in_background" t)

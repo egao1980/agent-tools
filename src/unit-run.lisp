@@ -203,6 +203,30 @@ previous session's log); LOG: its SUP:UNIT-LOG, or NIL without a log file."
     (and cut (string/= (subseq key 0 cut)
                        (sup:supervisor-id (unit-tools-supervisor tools))))))
 
+(defun %previous-log (tools key)
+  "The SUP:UNIT-LOG of the previous session's KEY, or NIL when these tools may not
+see it: PREVIOUS is off, KEY has no log, or the scope is below the root and the
+log's header names no owner at or below the same scope path (#22)."
+  (when (and (unit-tools-previous tools) (%previous-key-p tools key))
+    (let ((path (mapcar #'princ-to-string (sup:scope-path (unit-tools-scope tools))))
+          (log (ss:index-unit-log (unit-tools-index tools) key)))
+      (when (and log (or (null path) (%path-prefix-p path (%log-owner log))))
+        log))))
+
+(defun %path-prefix-p (prefix path)
+  (let ((end (mismatch prefix path :test #'equal)))
+    (or (null end) (= end (length prefix)))))
+
+(defun %log-header (log)
+  "The detail plist of LOG's first header record, or NIL."
+  (let ((record (first (sup:log-read log :types '(:header) :limit 1))))
+    (and record (sup:log-record-detail record))))
+
+(defun %log-owner (log)
+  "The scope path that owned LOG's unit, as strings; () for the root scope or a
+log that does not say."
+  (getf (%log-header log) :owner))
+
 (defun %unit-not-found (arg given)
   (error 'unit-not-found
          :unit given
@@ -212,24 +236,20 @@ previous session's log); LOG: its SUP:UNIT-LOG, or NIL without a log file."
 (defun %resolve-log (tools key &key (given key) (arg "unit"))
   "KEY (a unit id, or a previous session's key) → a %VLOG, else UNIT-NOT-FOUND
 naming GIVEN (the argument ARG as the model wrote it)."
-  (let ((u (sup:find-unit (unit-tools-supervisor tools) key)))
+  (let* ((u (sup:find-unit (unit-tools-supervisor tools) key))
+         (previous (and (null u) (%previous-log tools key))))
     (cond ((and u (%owned-p u (unit-tools-scope tools)))
            (%make-vlog key u (%unit-log-or-nil u) nil))
-          ((and (null u) (unit-tools-previous tools) (%previous-key-p tools key))
-           (let ((log (ss:index-unit-log (unit-tools-index tools) key)))
-             (if log
-                 (%make-vlog key nil log t)
-                 (%unit-not-found arg given))))
+          (previous (%make-vlog key nil previous t))
           (t (%unit-not-found arg given)))))
 
 (defun %visible-keys (tools)
   "The index keys these tools may search, in the index's order: the scope's
-units, then (with UNIT-TOOLS-PREVIOUS) previous sessions' logs."
+units, then the previous sessions' logs %PREVIOUS-LOG allows."
   (let ((live (make-hash-table :test #'equal)))
     (dolist (u (sup:find-units (unit-tools-supervisor tools) :owner (unit-tools-scope tools)))
       (setf (gethash (sup:unit-id u) live) t))
-    (remove-if-not (lambda (k) (or (gethash k live)
-                                   (and (unit-tools-previous tools) (%previous-key-p tools k))))
+    (remove-if-not (lambda (k) (or (gethash k live) (%previous-log tools k)))
                    (ss:index-log-keys (unit-tools-index tools)))))
 
 (defun %vlog-status (v)
@@ -311,12 +331,11 @@ PRINC-TO-STRING)."
                "<thread>")))))
 
 (defun %previous-row (tools key kind owner label)
-  "The unit_list row of the previous session's log KEY, or NIL when a filter
-leaves it out."
-  (let* ((log (ss:index-unit-log (unit-tools-index tools) key))
+  "The unit_list row of the previous session's log KEY, or NIL when these tools
+may not see it or a filter leaves it out."
+  (let* ((log (%previous-log tools key))
          (first-record (and log (first (sup:log-read log :types t :limit 1))))
-         (header (and log (first (sup:log-read log :types '(:header) :limit 1))))
-         (kind-name (let ((k (and header (getf (sup:log-record-detail header) :kind))))
+         (kind-name (let ((k (and log (getf (%log-header log) :kind))))
                       (if k (string-downcase (princ-to-string k)) "-"))))
     (when (and log
                (or (null kind) (string= kind kind-name))
@@ -788,6 +807,7 @@ line naming unit ID, everything within MAX characters."
     (when check-limit
       (%check-job-limit tools))
     (let ((job (make-instance '%unit-job :id (sup:unit-id unit) :command command :unit unit)))
+      (%drop-finished-jobs tools)
       (push job (%shell-jobs tools))
       job)))
 
@@ -891,6 +911,7 @@ it never comes before output still unread."
     (bt2:with-lock-held ((%unit-job-lock job))
       (let ((finished (sup:unit-finished-p u)))
         (multiple-value-bind (text dropped) (%unit-job-take tools job finished)
+          (when finished (%note-job-read job))
           (%with-note tools (%output-text tools text dropped :unit-id (shell-job-id job))
                       (if finished
                           (%status-line job)

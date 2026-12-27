@@ -90,7 +90,9 @@ source has a supervisor (the job id is then the unit id, \"shell-job-<n>\"), els
    (launch :initarg :launch :initform nil :reader shell-job-launch
            :documentation "R4d-4a: the STACK-COMPUTE:CONFINED-LAUNCH the job runs (kept, released,
 after it ended) when the source is confined, else NIL. Under a supervisor: the unit's
-SUPERVISOR-PROTOCOL:UNIT-CONFINED-LAUNCH."))
+SUPERVISOR-PROTOCOL:UNIT-CONFINED-LAUNCH.")
+   (last-read :initform nil :accessor %job-last-read
+              :documentation "Internal real time of the last read after the job finished, or NIL."))
   (:documentation "A background command started by bash run_in_background
 (or the RUN-IN-BACKGROUND restart). The implementation may subclass it or add
 slots."))
@@ -132,6 +134,10 @@ bash and job_input, so with no deciding permission rule they ask.")
 status line is not counted); see TRUNCATE-SHELL-OUTPUT.")
    (max-jobs :initarg :max-jobs :initform 8 :reader shell-tools-max-jobs
              :documentation "Running background jobs at a time.")
+   (max-finished-jobs :initarg :max-finished-jobs :initform 32
+                      :reader shell-tools-max-finished-jobs
+                      :documentation "Finished background jobs kept (#22). Beyond it the least
+recently read ones go first, then the oldest whose output was never read.")
    (max-job-buffer :initarg :max-job-buffer :initform 1000000
                    :reader shell-tools-max-job-buffer
                    :documentation "Characters of unread output a job keeps;
@@ -211,6 +217,7 @@ filesystem by identity)."
 (defun make-shell-tools (&key root (executor :auto) shell dialect env inherit-environment
                            (needs-approval t) (default-timeout 120000)
                            (max-timeout 600000) (max-output 30000) (max-jobs 8)
+                           (max-finished-jobs 32)
                            (max-job-buffer 1000000) (tools +shell-tool-names+)
                            supervisor scope confinement compute-backend)
   "→ a SHELL-TOOLS source rooted at ROOT (a string, pathname or local
@@ -268,6 +275,7 @@ unavailable) is per command, SHELL-CONFINEMENT-REFUSED, and nothing runs."
   (check-type max-timeout (integer 1))
   (check-type max-output (integer 1))
   (check-type max-jobs (integer 1))
+  (check-type max-finished-jobs (integer 0))
   (check-type max-job-buffer (integer 1))
   (check-type tools list)
   (%check-env env)
@@ -317,6 +325,8 @@ unavailable) is per command, SHELL-CONFINEMENT-REFUSED, and nothing runs."
                        :max-timeout max-timeout
                        :max-output max-output
                        :max-jobs max-jobs
+                       :max-finished-jobs
+                       max-finished-jobs
                        :max-job-buffer max-job-buffer
                        :names (remove-if-not (lambda (n) (member n tools :test #'equal))
                                              +shell-tool-names+)
@@ -378,9 +388,27 @@ Idempotent. → NIL. H8c: with a supervisor, close the source's scope instead
       (%kill-job job 5)))
   nil)
 
+(defun %note-job-read (job)
+  "JOB had finished when its output was read."
+  (setf (%job-last-read job) (get-internal-real-time)))
+
+(defun %drop-finished-jobs (tools)
+  "Lock held. Keep MAX-FINISHED-JOBS finished jobs: first the ones whose final
+output was read go, least recently read first, then the oldest unread ones."
+  (let* ((finished (remove :running (%shell-jobs tools) :key #'shell-job-status))
+         (excess (- (length finished) (shell-tools-max-finished-jobs tools))))
+    (when (plusp excess)
+      (let* ((read (sort (remove-if-not #'%job-last-read finished) #'< :key #'%job-last-read))
+             (unread (reverse (remove-if #'%job-last-read finished)))
+             (drop (subseq (append read unread) 0 excess)))
+        (setf (%shell-jobs tools)
+              (remove-if (lambda (job) (member job drop)) (%shell-jobs tools)))))))
+
 (defun shell-tools-jobs (tools)
-  "→ the SHELL-JOBs of TOOLS, oldest first, finished ones included."
+  "→ the SHELL-JOBs of TOOLS, oldest first: the running ones and up to
+SHELL-TOOLS-MAX-FINISHED-JOBS finished ones."
   (bt2:with-lock-held ((%shell-lock tools))
+    (%drop-finished-jobs tools)
     (reverse (%shell-jobs tools))))
 
 (defun find-shell-job (tools id)

@@ -75,6 +75,50 @@ running sleeper owned by s (labels tool=bash), a process that failed with 3.
            (ignore-errors (close-unit-tools tools))
            (quiet-shutdown sup)))))))
 
+;;; #22: a scoped source sees only the earlier logs of its own scope path.
+
+(defun previous-key (sup unit)
+  (format nil "~a--~a" (sup:supervisor-id sup) (sup:unit-id unit)))
+
+(deftest unit-tools-previous-logs-follow-the-scope
+  (call-with-state-dir
+   (lambda (dir)
+     (let (mine-key child-key other-key root-key)
+       (let* ((old (sup:make-supervisor :exit-hook nil :state-directory dir))
+              (mine (sup:make-scope old :agent "mine"))
+              (child (sup:make-scope old :tool-source "shell" :parent mine))
+              (other (sup:make-scope old :agent "mine-too")))
+         (flet ((old-key (text &rest keys)
+                  (previous-key old (apply #'thread-lines old (list text) keys))))
+           (setf mine-key (old-key "secret alpha" :owner mine)
+                 child-key (old-key "secret beta" :owner child)
+                 other-key (old-key "secret gamma" :owner other)
+                 root-key (old-key "secret delta")))
+         (quiet-shutdown old))
+       (let* ((sup (sup:make-supervisor :exit-hook nil :state-directory dir))
+              (scoped (make-unit-tools :supervisor sup :scope (sup:make-scope sup :agent "mine")))
+              (all (make-unit-tools :supervisor sup)))
+         (unwind-protect
+              (flet ((listed (tools)
+                       (let ((text (ucall tools "unit_list" "include_previous" t)))
+                         (mapcar (lambda (key) (and (has key text) t))
+                                 (list mine-key child-key other-key root-key))))
+                     (found (tools)
+                       (let ((text (ucall tools "unit_search" "query" "secret")))
+                         (mapcar (lambda (word) (and (has word text) t))
+                                 '("alpha" "beta" "gamma" "delta")))))
+                (ok (equal '(t t nil nil) (listed scoped)))
+                (ok (equal '(t t nil nil) (found scoped)))
+                (ok (has "secret beta" (ucall scoped "unit_read" "unit" child-key)))
+                (dolist (key (list other-key root-key))
+                  (ok (typep (failure (ucall scoped "unit_read" "unit" key)) 'unit-not-found))
+                  (ok (typep (failure (ucall scoped "unit_tail" "unit" key)) 'unit-not-found)))
+                (ok (equal '(t t t t) (listed all)) "the root scope sees every earlier log")
+                (ok (equal '(t t t t) (found all))))
+           (ignore-errors (close-unit-tools scoped))
+           (ignore-errors (close-unit-tools all))
+           (quiet-shutdown sup)))))))
+
 (deftest unit-list-truncation
   (with-units (tools sup :tool-keys (:max-results 2))
     (let ((us (loop for i below 3 collect (thread-lines sup (list (format nil "u~d" i))))))

@@ -133,6 +133,7 @@
    #:close-unit-tools
    #:parse-time-argument
    #:unit-not-found
-   #:unit-not-found-unit))
+   #:unit-not-found-unit
+   #:shell-tools-max-finished-jobs))
 
 (in-package #:agent-tools)
