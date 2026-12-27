@@ -21,6 +21,7 @@
     (ok (= 600000 (shell-tools-max-timeout tools)))
     (ok (= 30000 (shell-tools-max-output tools)))
     (ok (= 8 (shell-tools-max-jobs tools)))
+    (ok (= 32 (shell-tools-max-finished-jobs tools)))
     (ok (= 1000000 (shell-tools-max-job-buffer tools)))
     (ok (equal +shell-tool-names+ (shell-tools-names tools)))
     (ok (equal '("bash" "job_output" "job_input" "job_kill" "job_list")

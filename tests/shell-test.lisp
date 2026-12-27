@@ -235,6 +235,33 @@ restored afterwards."
                        #\Tab #\Tab #\Tab #\Tab (sleep-command 30))
                (shell tools "job_list")))))
 
+;;; #22: finished jobs are kept up to a count.
+
+(defun finish-jobs (tools n)
+  "Start N background echoes one after the other; each has ended on return."
+  (loop repeat n
+        do (bash tools "echo x" "run_in_background" t)
+           (let ((job (car (last (shell-tools-jobs tools)))))
+             (wait-for (lambda () (not (eq :running (shell-job-status job))))
+                       :timeout 20))))
+
+(defun job-ids (tools) (mapcar #'shell-job-id (shell-tools-jobs tools)))
+
+(deftest-executors job-list-keeps-the-last-finished-jobs
+  (with-shell (tools root executor :max-finished-jobs 3) '()
+    (bash tools (sleep-command 30) "run_in_background" t)
+    (finish-jobs tools 3)
+    (ok (equal '("job-1" "job-2" "job-3" "job-4") (job-ids tools)) "up to the count: all kept")
+    (job-output tools "job-4")
+    (job-output tools "job-3")
+    (finish-jobs tools 1)
+    (ok (equal '("job-1" "job-2" "job-3" "job-5") (job-ids tools))
+        "the least recently read finished job goes first")
+    (finish-jobs tools 2)
+    (ok (equal '("job-1" "job-5" "job-6" "job-7") (job-ids tools))
+        "then the other read one, then the oldest unread; a running job always stays")
+    (ok (typep (failure (job-output tools "job-2")) 'job-not-found))))
+
 (deftest-executors job-errors
   (with-shell (tools root executor) '()
     (dolist (name '("job_output" "job_kill"))

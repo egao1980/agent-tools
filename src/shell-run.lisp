@@ -112,7 +112,11 @@ for the next take. FINISHED-P: the job had finished when the text was taken
            (dropped (%job-dropped job)))
       (unless peek
         (setf (%job-start job) end
-              (%job-dropped job) 0))
+              (%job-dropped job) 0)
+        (when (%job-finished job)       ; nothing follows: free the buffer
+          (setf (slot-value job 'text)
+                (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)
+                (%job-start job) 0)))
       (values chunk dropped (%status-line job) (%job-finished job)))))
 
 (declaim (ftype function %truncate-in-unit)) ; src/unit-run.lisp
@@ -491,6 +495,7 @@ reservation; it is released (car set to NIL) first."
       (%check-job-limit tools))
     (let ((id (format nil "job-~d" (incf (%shell-counter tools)))))
       (setf (slot-value job 'id) id)
+      (%drop-finished-jobs tools)
       (push job (%shell-jobs tools))
       job)))
 
@@ -538,7 +543,8 @@ the POSIX form /C:/dir/ is not a usable directory, and /dir/ elsewhere."
   (or (find-shell-job tools id)
       (error 'job-not-found
              :id id
-             :message (format nil "there is no job ~a on this source; job_list shows the jobs" id))))
+             :message (format nil "there is no job ~a on this source; job_list shows the jobs (the last ~d finished ones are kept)"
+                              id (shell-tools-max-finished-jobs tools)))))
 
 ;;; --- tools -------------------------------------------------------------------
 
@@ -618,6 +624,7 @@ the POSIX form /C:/dir/ is not a usable directory, and /dir/ elsewhere."
   (when (plusp wait-ms)
     (%wait-finished job (/ wait-ms 1000d0)))
   (multiple-value-bind (chunk dropped status finished) (%job-take job)
+    (when finished (%note-job-read job))
     ;; R4d-4a: the denial note only with a final status (FINISHED from the take).
     (%with-note tools (%output-text tools chunk dropped) status
                 (and finished (shell-job-exit-code job)))))
