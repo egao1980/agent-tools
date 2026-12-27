@@ -8,9 +8,12 @@
 ;;;   shell prefix + the command line exactly as the unconfined path builds it)
 ;;;   with :DIRECTORY the resolved workdir and :ENV the shell overrides
 ;;;   (%SHELL-OVERRIDES); then the job's executor runs the launch:
-;;;   :PTY → PTY:SPAWN-PTY (CONFINED-LAUNCH-ARGV) :ENVIRONMENT (CONFINED-LAUNCH-ENV)
+;;;   :PTY → PTY:PTY-START (CONFINED-LAUNCH-ARGV) :ENVIRONMENT (CONFINED-LAUNCH-ENV)
 ;;;   :INHERIT-ENVIRONMENT NIL :DIRECTORY (CONFINED-LAUNCH-DIRECTORY);
 ;;;   :PROCESS → PROC:LAUNCH with :ENV (CONFINED-LAUNCH-ENV) :ENV-MODE :REPLACE.
+;;;   #26: the pty is opened before CONFINE-COMMAND, which gets its device as
+;;;   :TERMINAL when B has that feature (Seatbelt): the command can open its own
+;;;   terminal and no other.
 ;;;   The job keeps the launch (SHELL-JOB-LAUNCH). The launch is released
 ;;;   (STACK-COMPUTE:RELEASE-CONFINED-LAUNCH) exactly once, after the job's
 ;;;   handle is closed (its tree killed): normal exit, timeout (I-kill),
@@ -185,18 +188,33 @@ Other start errors are declined and keep their own path."
                (null (uiop:probe-file* (uiop:parse-native-namestring program))))
       (%cannot-start tools "no such file"))))
 
-(defun %confine-argv (tools command argv directory)
+(defun %confine-argv (tools command argv directory terminal)
   "→ the CONFINED-LAUNCH for ARGV in DIRECTORY; a refusal signals
-SHELL-CONFINEMENT-REFUSED before anything exists."
+SHELL-CONFINEMENT-REFUSED before the command exists. TERMINAL: NIL, or the device of
+the pty made for this command, the one terminal it may open."
   (%call-refusing-unconfined
    command
    (lambda ()
      (sc:confine-command (shell-tools-compute-backend tools) (shell-tools-confinement tools)
-                         argv :directory directory :env (%shell-overrides tools)))))
+                         argv :directory directory :env (%shell-overrides tools)
+                         :terminal terminal))))
 
-(defun %spawn-launch-handle (tools launch)
-  "Run LAUNCH on the tools' executor with exactly its argv, environment and
-directory. A spawn failure releases LAUNCH, then signals TOOL-UNAVAILABLE."
+(defun %open-launch-pty (tools)
+  "→ the pty of the next command under the :PTY executor, with no child yet (values PTY
+TERMINAL); NIL NIL under :PROCESS. TERMINAL is NIL where the backend cannot allow a
+single terminal (Landlock): it then runs without that rule, as before."
+  (if (eq (shell-tools-executor tools) :pty)
+      (let ((pty (handler-case (pty:open-pty :cols 512 :rows 50)
+                   (pty:pty-spawn-error (c) (%cannot-start tools c)))))
+        (values pty
+                (and (sc:confinement-supports-p (shell-tools-compute-backend tools) :terminal)
+                     (pty:pty-terminal-name pty))))
+      (values nil nil)))
+
+(defun %spawn-launch-handle (tools launch pty)
+  "Run LAUNCH with exactly its argv, environment and directory: on PTY (its
+%OPEN-LAUNCH-PTY), or as a process when PTY is NIL. A spawn failure releases LAUNCH,
+then signals TOOL-UNAVAILABLE."
   (let ((argv (sc:confined-launch-argv launch))
         (env (sc:confined-launch-env launch))
         (directory (uiop:native-namestring (sc:confined-launch-directory launch))))
@@ -204,21 +222,20 @@ directory. A spawn failure releases LAUNCH, then signals TOOL-UNAVAILABLE."
              (sc:release-confined-launch launch)
              (%cannot-start tools condition)))
       (handler-case
-          (ecase (shell-tools-executor tools)
-            (:pty
-             (pty:spawn-pty argv :directory directory :environment env
-                                 :inherit-environment nil :cols 512 :rows 50))
-            (:process
-             (proc:launch argv :input nil :output nil :error-output :output
-                               :element-type :octets :directory directory
-                               :env env :env-mode :replace
-                               :process-group (%process-groups-p))))
+          (if pty
+              (pty:pty-start pty argv :directory directory :environment env
+                                      :inherit-environment nil)
+              (proc:launch argv :input nil :output nil :error-output :output
+                                :element-type :octets :directory directory
+                                :env env :env-mode :replace
+                                :process-group (%process-groups-p)))
         (pty:pty-spawn-error (c) (fail c))
         (proc:process-error (c) (fail c))))))
 
 (defun %spawn-confined-job (tools command directory &key foreground)
-  "%SPAWN-JOB for a confined TOOLS: confine, spawn the launch, keep it on the job.
-The launch is released by %FINISH once the pump runs; before that, by this function."
+  "%SPAWN-JOB for a confined TOOLS: open the pty (its name goes into the confinement),
+confine, spawn the launch, keep it on the job. The launch is released by %FINISH once
+the pump runs; before that, with the pty, by this function."
   (%check-shell-program tools)
   (let* ((executor (shell-tools-executor tools))
          (posix-eof (and foreground (eq executor :pty)
@@ -227,35 +244,39 @@ The launch is released by %FINISH once the pump runs; before that, by this funct
                        (list (if posix-eof
                                  (concatenate 'string "exec </dev/null; " command)
                                  command))))
-         ;; A refusal unwinds from here: no job, no handle, no id.
-         (launch (%confine-argv tools command argv directory))
+         (launch nil)
          (pumped nil))
-    (unwind-protect
-         (let ((job (make-instance '%job :tools tools :executor executor :id nil
-                                         :command command :launch launch
-                                         :cap (shell-tools-max-job-buffer tools))))
-           (setf (%job-handle job) (%spawn-launch-handle tools launch))
-           (when (bt2:with-lock-held ((%shell-lock tools))
-                   (if (shell-tools-closed-p tools)
-                       t
-                       (progn (push job (%shell-live tools)) nil)))
-             ;; Closed while it started: the tree first, then the launch.
-             (%close-handle job)
-             (sc:release-confined-launch launch)
-             (%closed-error "bash"))
-           (when (and foreground (eq executor :process))
-             (handler-case (close (proc:stdin (%job-handle job)))
-               (stream-error () nil)))
-           (bt2:make-thread (lambda () (%run-pump job)) :name "agent-tools shell job")
-           (setf pumped t)                ; from here %FINISH releases the launch
-           (when (and foreground (eq executor :pty) (not posix-eof))
-             (%post job (list :write (make-array 1 :element-type '(unsigned-byte 8)
-                                                   :initial-element 4)
-                              (list nil))))
-           job)
-      ;; Any other exit before the pump started (idempotent backstop).
-      (unless pumped
-        (sc:release-confined-launch launch)))))
+    (multiple-value-bind (pty terminal) (%open-launch-pty tools)
+      (unwind-protect
+           ;; A refusal unwinds from here: no job, no process, no id.
+           (let ((job (make-instance '%job
+                                     :tools tools :executor executor :id nil :command command
+                                     :launch (setf launch (%confine-argv tools command argv directory
+                                                                         terminal))
+                                     :cap (shell-tools-max-job-buffer tools))))
+             (setf (%job-handle job) (%spawn-launch-handle tools launch pty))
+             (when (bt2:with-lock-held ((%shell-lock tools))
+                     (if (shell-tools-closed-p tools)
+                         t
+                         (progn (push job (%shell-live tools)) nil)))
+               ;; Closed while it started: the tree first, then the launch.
+               (%close-handle job)
+               (sc:release-confined-launch launch)
+               (%closed-error "bash"))
+             (when (and foreground (eq executor :process))
+               (handler-case (close (proc:stdin (%job-handle job)))
+                 (stream-error () nil)))
+             (bt2:make-thread (lambda () (%run-pump job)) :name "agent-tools shell job")
+             (setf pumped t)              ; from here %FINISH releases the launch
+             (when (and foreground (eq executor :pty) (not posix-eof))
+               (%post job (list :write (make-array 1 :element-type '(unsigned-byte 8)
+                                                     :initial-element 4)
+                                (list nil))))
+             job)
+        ;; Any other exit before the pump started (idempotent backstop).
+        (unless pumped
+          (when pty (pty:pty-close pty))
+          (when launch (sc:release-confined-launch launch)))))))
 
 ;;; --- confined bash under a supervisor ---------------------------------------------
 
