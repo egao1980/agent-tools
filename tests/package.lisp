@@ -7,6 +7,7 @@
                     (#:json #:json-protocol)
                     (#:sup #:supervisor-protocol)
                     (#:ss #:supervisor-protocol/search)
-                    (#:sc #:compute-protocol)))
+                    (#:sc #:compute-protocol)
+                    (#:pty #:pty-protocol)))
 
 (in-package #:agent-tools/tests)
